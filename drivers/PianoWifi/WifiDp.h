@@ -37,7 +37,7 @@ namespace pianowifi {
 constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, kDpReoEntries = 2048, kDpReoExcEntries = 128,
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
-// Expanded from 64 to 256 so HE160 en0 bursts and AWDL HWDP BA64 bursts drain without stalling at the 2ms/250us poll boundary.
+// Expanded from 64 to 512 so HE160 en0 bursts and AWDL HWDP BA64 bursts drain without stalling at the 2ms/250us poll boundary.
 constexpr uint32_t kDpRxBudget = 512;
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
 constexpr uint32_t kDpLinkDescBytes = 128;
@@ -829,8 +829,10 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
       }
     } else if (!first) {
       // Continuation subframe of a multi-buffer A-MSDU (possibly after a dpPoll budget boundary).
-      const bool ok = dp.awdlAmsdu.active && deliverAwdlAmsduPayload(dp, frame, length, deliver);
-      if (last) dp.awdlAmsdu.active = false;
+      // Verify peerId + tid match the opening rx_mpdu_start so interleaved MPDUs never splice headers.
+      const bool sameMpdu = dp.awdlAmsdu.active && peerId == dp.awdlAmsdu.peerId && tid == dp.awdlAmsdu.tid;
+      const bool ok = sameMpdu && deliverAwdlAmsduPayload(dp, frame, length, deliver);
+      if (sameMpdu && last) dp.awdlAmsdu.active = false;
       return ok;
     }
   } else if (decap == kRxDecap8023 && dp.awdlRxEnabled) {

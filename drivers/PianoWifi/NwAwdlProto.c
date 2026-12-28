@@ -332,6 +332,7 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
   if (version == 0u) return NW_MGMT_RX_MALFORMED;
 
   size_t tlv_len = len - NW_AWDL_MIN_ACTION_FRAME_LEN;
+  if (tlv_len > 0xffffu) return NW_MGMT_RX_MALFORMED;
   size_t valid_tlv_len = tlv_len;
   uint16_t tlv_count = 0u;
   if (tlv_len > 0u) {

@@ -4939,6 +4939,14 @@ void awdlProgramSw2wbmInChip()
   }
 }
 
+void awdlWakeWorker()
+{
+  if (!gTxLock || !gTxQueue) return;
+  IOLockLock(gTxLock);
+  if (gTxWaiting) IOLockWakeup(gTxLock, gTxQueue, true);
+  IOLockUnlock(gTxLock);
+}
+
 void awdlEngineQuiesce()
 {
   if (!gArgs.awdl || !gAwdlRt || !gAwdlLock) return;
@@ -4946,6 +4954,7 @@ void awdlEngineQuiesce()
   gAwdlRt->quiescing = true;
   gAwdlRt->configuredEnabled = false;
   IOLockUnlock(gAwdlLock);
+  awdlWakeWorker();
 }
 
 }  // namespace
@@ -4994,6 +5003,7 @@ extern "C" void piano_wifi_net_awdl_detach(void *ctx)
   }
   IOLockUnlock(gAwdlLock);
   IOLockUnlock(gAwdlCallLock);
+  awdlWakeWorker();
 }
 
 extern "C" int piano_wifi_net_awdl_configure(int enable, uint32_t oper_mode, const uint8_t mac[6])
@@ -5071,8 +5081,8 @@ extern "C" int piano_wifi_net_awdl_tx_mbuf(void *ctx, mbuf_t packet, uint32_t le
   const uint64_t tsUs = nowUs();
   const uint64_t tsMs = tsUs / 1000ULL;
   bool ok = false;
-  if (gAwdlRt->hwdp.isActive() && length > 100u) {
-    // Fast path: bulk data (>100 B, cannot be a pure TCP ACK) copies directly into txRing[txTail] (zero scratch copy).
+  if (gAwdlRt->hwdp.isActive() && length > 128u) {
+    // Fast path: bulk data (>128 B, cannot be a pure TCP ACK or background ICMPv6 NDP/MLD) copies directly into txRing[txTail].
     if (mbuf_copydata(packet, 0, length, gAwdlRt->txRing[gAwdlRt->txTail].frame) != 0) {
       IOLockUnlock(gAwdlLock);
       return EFAULT;
@@ -5149,11 +5159,14 @@ extern "C" void piano_wifi_net_awdl_sleep_quiesce(void)
   gAwdlRt->quiescing = true;
   gAwdlRt->configuredEnabled = false;
   gAwdlRt->configureProto(false, awdl::kModeOff, nowMs());
+  const bool hadHwdp = !gAwdlRt->hwdp.isIdle();
   IOLockUnlock(gAwdlLock);
-  const uint64_t deadline = nowMs() + awdl::kQuiesceBudgetMs;
+  awdlWakeWorker();
+  const uint64_t budgetMs = hadHwdp ? 200u : awdl::kQuiesceBudgetMs;
+  const uint64_t deadline = nowMs() + budgetMs;
   while (nowMs() < deadline) {
     IOLockLock(gAwdlLock);
-    const bool busy = gAwdlRt->mon.isActive() || gAwdlRt->roc.isActive();
+    const bool busy = gAwdlRt->mon.isActive() || gAwdlRt->roc.isActive() || !gAwdlRt->hwdp.isIdle();
     IOLockUnlock(gAwdlLock);
     if (!busy) return;
     IOSleep(2);
@@ -5164,7 +5177,11 @@ extern "C" void piano_wifi_net_awdl_sleep_quiesce(void)
     ++gAwdlRt->roc.quiesceTimeouts;
     gAwdlRt->roc.forceDisabled();
   }
-  gHtt.errDstOwned = false;
+  if (!gAwdlRt->hwdp.isIdle()) {
+    dpAwdlTxStop(gDp);
+    gAwdlRt->hwdp.forceIdle();
+  }
+  gHtt.errDstOwned = (gAwdlRt->sw2wbm.va != nullptr);
   IOLockUnlock(gAwdlLock);
 }
 
@@ -5961,8 +5978,9 @@ void waitForTx(bool blocked)
   const bool awdlHasTx = gAwdlRt && gAwdlRt->hasPendingTxAtomic();
   const bool awdlHasRx = gAwdlRt && gAwdlRt->hasPendingRxAtomic();
   const bool awdlActive = gAwdlRt && gAwdlRt->hwdpActiveAtomic();
+  const bool awdlNotIdle = gAwdlRt && gAwdlRt->hwdpNotIdleAtomic();
   const bool awdlHeldAckOnly = gAwdlRt && gAwdlRt->onlyHeldAckAtomic();
-  const bool awdlHot = awdlActive || awdlHasTx || awdlHasRx;
+  const bool awdlHot = awdlNotIdle || awdlHasTx || awdlHasRx;
   const bool lowLatency = awdlHot || gStaThroughputHigh || (gLastDpActivityMs && now < gLastDpActivityMs + 50u);
   IOLockLock(gTxLock);
   if (netShouldWait(*gTxQueue, blocked)) {
@@ -6679,8 +6697,8 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
   if (gAwdlRt->hwdpKickoutPending) gAwdlRt->hwdpKickoutPending = false;
   // Want HWDP ONLY while an AirDrop transfer session is active; once idle for kAwdlHwdpIdleTimeoutMs (or 1s when en0
   // starts a bulk Speedtest/download), vdev 3 tears down cleanly and returns 100% airtime to en0.
-  const bool hwdpWant = gAwdlRt->hwdp.enabled && awdlWantOn && gL8.on && gDp.programmed && !staJoining &&
-                        !kickoutReset && (hwdpPeerCandidate != nullptr);
+  const bool hwdpWant = gAwdlRt->hwdp.enabled && awdlWantOn && gL8.on && gDp.programmed && gAwdlReoPool.va &&
+                        !staJoining && !kickoutReset && (hwdpPeerCandidate != nullptr);
   const bool hwdpOwnsRadio = hwdpWant || !gAwdlRt->hwdp.isIdle();
   awdl::AwdlHwdpEngine::StepContext hctx;
   hctx.urgentStop = stopReq || !awdlWantOn || staJoining || gHwdpCrashTripped || kickoutReset;
@@ -6710,7 +6728,7 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
     hctx.peerUnmapped = true;
   }
   hctx.delbaDone = (gAwdlRt->baTxComplOk + gAwdlRt->baTxComplFail) != gAwdlRt->hwdpDelbaComplSeq;
-  hctx.inFlightTcl = dpInFlightTxCount(gDp);
+  hctx.inFlightTcl = gDp.awdlInFlight;
   hctx.nowMs = now;
   hctx.wantActive = hwdpWant;
   hctx.peerMac = hwdpPeerCandidate;
@@ -6989,10 +7007,10 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       WmiWriter hw;
       const uint32_t hwn = gAwdlRt->hwdp.buildWmi(hwdpOp, hw, gAwdlWmiOut, sizeof(gAwdlWmiOut), kWmiPdevIdSoc,
                                                   chains, reoBus);
-      const int rc = hwn ? linkSendWmi(gLink, gAwdlWmiOut, hwn) : ((hwdpOp == awdl::HwdpOp::kSendSetupReo) ? 1 : -1);
+      const int rc = hwn ? linkSendWmi(gLink, gAwdlWmiOut, hwn) : -1;
       if (rc == 1 && hwdpOp == awdl::HwdpOp::kSendPeerAuthorize) {
-        const uint32_t bankCfg = gAwdlRt->hwdp.bankConfig();
         const HttPeerMap *hpeer = httPeerMapOf(gHtt, awdl::kAwdlHwdpVdevId, gAwdlRt->hwdp.peerMac);
+        const uint32_t bankCfg = (hpeer && hpeer->hasSearch) ? gAwdlRt->hwdp.bankConfig() : kDpBankAwdlNativeAddrX;
         dpAwdlTxSetupPeer(gDp, gChipIo, awdl::kAwdlHwdpVdevId, kWmiPdevIdSoc, hpeer, bankCfg);
         gDp.onAwdlTxDrop = nullptr;
         gDp.onAwdlTxDropCtx = nullptr;
@@ -7782,6 +7800,14 @@ __attribute__((noinline)) void ladderReset()
   }
   gStaPlanned = false;
   gL7EndedOnRequest = false;
+  gLastDpActivityMs = 0u;
+  gStaWinStartMs = 0u;
+  gStaRxBytesWin = 0u;
+  gStaTxBytesWin = 0u;
+  gStaRxBps = 0u;
+  gStaTxBps = 0u;
+  gStaThroughputHigh = false;
+  gStaThroughputBulk = false;
   renew(gL8);
   renew(gRates);
   renew(gVdevCounters);
@@ -7806,11 +7832,15 @@ __attribute__((noinline)) const char *rejoinWait(IOService *owner, uint32_t wait
     if (gLink.step == kLinkStopped) return linkErrorName(gLink.error);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
+    if (gArgs.awdl) awdlEngineTurn(now, __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0);
     if (mhiHealth(gMhiIo, gBoot.bhi).dead()) {
       gChipDead = true;
       return "the chip died";
     }
-    IOSleep(20);
+    const bool awdlBusyRejoin = gAwdlRt && (gAwdlRt->hwdpNotIdleAtomic() ||
+                                            gAwdlRt->hasPendingTxAtomic() || gAwdlRt->hasPendingRxAtomic());
+    if (gL8.on && awdlBusyRejoin) waitForTx(false);
+    else IOSleep(20);
   }
   return nullptr;
 }

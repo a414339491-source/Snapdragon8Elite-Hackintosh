@@ -2924,18 +2924,27 @@ struct AwdlHwdpEngine {
       peerCreated = false;
       peerAssociated = false;
       peerDelRespSeen = false;
-      state = HwdpState::kTeardownWaitPeerDel;
+      state = ok ? HwdpState::kTeardownWaitPeerDel
+                 : (anchorCreated ? HwdpState::kTeardownAnchorDelete
+                                  : (vdevStarted ? HwdpState::kTeardownVdevStop : HwdpState::kTeardownVdevDelete));
       return;
     case HwdpOp::kSendAnchorDelete:
       anchorCreated = false;
       peerDelRespSeen = false;
-      state = HwdpState::kTeardownWaitAnchorDel;
+      state = ok ? HwdpState::kTeardownWaitAnchorDel
+                 : (vdevStarted ? HwdpState::kTeardownVdevStop : HwdpState::kTeardownVdevDelete);
       return;
     case HwdpOp::kSendVdevStop:
-      state = HwdpState::kTeardownWaitStopped;
+      if (!ok) {
+        vdevStarted = false;
+        state = HwdpState::kTeardownVdevDelete;
+      } else {
+        state = HwdpState::kTeardownWaitStopped;
+      }
       return;
     case HwdpOp::kSendVdevDelete:
-      state = HwdpState::kTeardownWaitVdevDel;
+      if (!ok) finishIdle(nowMs);
+      else state = HwdpState::kTeardownWaitVdevDel;
       return;
     case HwdpOp::kNone:
       return;
@@ -3735,11 +3744,11 @@ struct AwdlHwRuntime {
            uint8_t(HwdpState::kIdle);
   }
 
-  // Zero-scratch bulk TX commit: caller already copied len (>100 B, cannot be a pure TCP ACK) directly into
-  // txRing[txTail].frame while holding gAwdlLock.
+  // Zero-scratch bulk TX commit: caller already copied len (>128 B, cannot be a pure TCP ACK or
+  // background ICMPv6 NDP/MLD <= 128 B) directly into txRing[txTail].frame while holding gAwdlLock.
   PIANO_AWDL_ENG_NOINLINE bool commitDirectBulkTx(uint32_t len, uint64_t nowMs, uint64_t nowUs = 0u)
   {
-    if (len <= 100u || len > kAwdlEthMax || txCount >= kAwdlTxRingSlots) return false;
+    if (len <= 128u || len > kAwdlEthMax || txCount >= kAwdlTxRingSlots) return false;
     AwdlEthSlot &s = txRing[txTail];
     const uint8_t *eth = s.frame;
     noteBulkUc(eth, len, nowMs);

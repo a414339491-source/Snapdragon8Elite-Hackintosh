@@ -1007,16 +1007,92 @@ static void testMicrosecondPureAckCoalescingAndDirectBulkTx()
   CHECK(rt->txCount == 1u && rt->heldPureAckCount == 1u && rt->txAckCoalesced == 2u);
   CHECK(rt->txRing[rt->txHead].queuedUs == t0Us && rt->txRing[rt->txHead].ackCoalesced == 2u);
 
-  // Direct zero-scratch bulk TX (>100 B) must flush held pure ACK immediately and commit directly.
+  // Direct zero-scratch bulk TX (>128 B) must flush held pure ACK immediately and commit directly,
+  // while <= 128 B frames (pure ACKs or background ICMPv6 NDP/MLD) are rejected so enqueueTxEth handles them.
   AwdlEthSlot &directSlot = rt->txRing[rt->txTail];
   std::memset(directSlot.frame, 0x5au, 1484u);
   std::memcpy(directSlot.frame + 0u, kPeerMac, 6u);
   std::memcpy(directSlot.frame + 6u, kSelfMac, 6u);
   directSlot.frame[12] = 0x86u; directSlot.frame[13] = 0xddu;
+  CHECK(!rt->commitDirectBulkTx(128u, t0Us / 1000ULL, t0Us + 140u));
   CHECK(rt->commitDirectBulkTx(1484u, t0Us / 1000ULL, t0Us + 150u));
   CHECK(rt->txCount == 2u && rt->heldPureAckCount == 0u && !rt->onlyHeldAckAtomic());
   CHECK(rt->hasPendingTxAtomic());
   CHECK(rt->txRing[rt->txHead].isPureAck == 0u);  // released immediately ahead of bulk frame
+}
+
+static void testActivePeersFullTableProtectsEn0AndPurgesDupes()
+{
+  auto feedMap3 = [](HttRx &target, uint32_t vdevId, uint32_t peerId, const uint8_t mac[6],
+                     uint16_t hwPeerId, uint16_t astHash) {
+    uint8_t msg[16] = {};
+    putLe32(msg + 0u, kHttT2hPeerMap3 | ((vdevId & 0xffu) << 8u) | ((peerId & 0xffffu) << 16u));
+    msg[4] = mac[0]; msg[5] = mac[1]; msg[6] = mac[2]; msg[7] = mac[3];
+    msg[8] = mac[4]; msg[9] = mac[5];
+    putLe32(msg + 12u, uint32_t(hwPeerId) | (uint32_t(astHash) << 16u));
+    httReceive(target, msg, sizeof(msg));
+  };
+  auto feedUnmap2 = [](HttRx &target, uint32_t peerId) {
+    uint8_t msg[12] = {};
+    putLe32(msg + 0u, kHttT2hPeerUnmap2 | ((peerId & 0xffffu) << 16u));
+    httReceive(target, msg, sizeof(msg));
+  };
+
+  HttRx rx;
+  const uint8_t en0Mac[6] = {0x3cu, 0x52u, 0xa1u, 0x10u, 0x20u, 0x30u};
+  feedMap3(rx, 0u, 1u, en0Mac, 100u, 5u);
+  CHECK(httPeerMapOf(rx, 0u, en0Mac) != nullptr);
+
+  // Fill all remaining 15 slots and churn 25 more non-en0 peers; en0 (vdev 0) MUST never be evicted.
+  for (uint32_t i = 0u; i < 40u; ++i) {
+    const uint8_t m[6] = {0x02u, 0x99u, 0x00u, 0x00u, uint8_t(i >> 8u), uint8_t(i & 0xffu)};
+    feedMap3(rx, 3u, 100u + i, m, uint16_t(200u + i), 1u);
+    const HttPeerMap *ap = httPeerMapOf(rx, 0u, en0Mac);
+    CHECK(ap != nullptr && ap->peerId == 1u && ap->hwPeerId == 100u);
+  }
+
+  // Reusing a peerId without unmap AND remapping an existing (vdevId, mac) to a new peerId must purge all stale duplicates.
+  HttRx rx2;
+  const uint8_t macA[6] = {0x02u, 0xaau, 0x00u, 0x00u, 0x00u, 0x01u};
+  const uint8_t macB[6] = {0x02u, 0xbbu, 0x00u, 0x00u, 0x00u, 0x02u};
+  feedMap3(rx2, 3u, 50u, macA, 300u, 2u);
+  feedMap3(rx2, 3u, 51u, macB, 301u, 3u);
+  // Firmware reuses peerId=50 for macB (missing unmap of macA AND old peerId=51 for macB).
+  feedMap3(rx2, 3u, 50u, macB, 302u, 4u);
+  CHECK(httPeerMapOf(rx2, 3u, macA) == nullptr);
+  CHECK(!httPeerIdMapped(rx2, 51u));
+  const HttPeerMap *mb = httPeerMapOf(rx2, 3u, macB);
+  CHECK(mb != nullptr && mb->peerId == 50u && mb->hwPeerId == 302u);
+  feedUnmap2(rx2, 50u);
+  CHECK(httPeerMapOf(rx2, 3u, macB) == nullptr && !httPeerIdMapped(rx2, 50u));
+}
+
+static void testTeardownWmiFailureFastForwardsWithoutTimeout()
+{
+  AwdlHwdpEngine eng;
+  std::memcpy(eng.selfMac, kSelfMac, 6u);
+  eng.enabled = true;
+  eng.reqBwMhz = 80u;
+  uint64_t nowMs = 90000u;
+  std::vector<HwdpOp> ops;
+  driveBringup(eng, 5745u, nowMs, ops);
+  CHECK(eng.isActive());
+
+  // Urgent teardown where every WMI delete/stop fails synchronously (rc < 0): must reach kIdle
+  // immediately without burning 300 ms cmdTimeouts in kTeardownWait*.
+  const uint32_t timeoutsBefore = eng.cmdTimeouts;
+  AwdlHwdpEngine::StepContext ctx;
+  ctx.urgentStop = true;
+  ctx.inFlightTcl = 0u;
+  ctx.nowMs = nowMs;
+  for (int guard = 0; guard < 16 && !eng.isIdle(); ++guard) {
+    const HwdpOp op = eng.step(ctx);
+    if (op != HwdpOp::kNone) {
+      eng.onOpDone(op, op == HwdpOp::kTeardownReoLocal, nowMs);
+    }
+  }
+  CHECK(eng.isIdle());
+  CHECK(eng.cmdTimeouts == timeoutsBefore);
 }
 
 int main()
@@ -1034,6 +1110,8 @@ int main()
   testAddbaDeferredUntilHwdpActiveAndPeerScoped();
   testForceIdleOnChipRestartAndBulkClear();
   testMicrosecondPureAckCoalescingAndDirectBulkTx();
+  testActivePeersFullTableProtectsEn0AndPurgesDupes();
+  testTeardownWmiFailureFastForwardsWithoutTimeout();
   if (gFailures) {
     std::printf("awdl_hwdp_lifecycle_host: %d FAILURES (%d checks)\n", gFailures, gChecks);
     return 1;

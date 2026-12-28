@@ -323,11 +323,24 @@ inline void httReceive(HttRx &rx, const uint8_t *payload, uint32_t length)
         bool sameMac = rx.activePeers[i].vdevId == vdevId;
         for (unsigned k = 0; k < 6 && sameMac; ++k) sameMac = rx.activePeers[i].mac[k] == mac[k];
         if (rx.activePeers[i].peerId == peerId || sameMac) {
-          slot = int(i);
-          break;
+          // Purge all stale duplicates matching either peerId or (vdevId, mac) across the full table.
+          rx.activePeerUsed[i] = false;
+          renew(rx.activePeers[i]);
+          if (slot < 0) slot = int(i);
         }
       }
-      if (slot < 0) slot = int(rx.peerEvents % kHttActivePeersMax);
+      if (slot < 0) {
+        // Table full: never evict en0 (vdevId == 0) if any non-zero vdev slot exists.
+        const unsigned start = rx.peerEvents % kHttActivePeersMax;
+        for (unsigned j = 0; j < kHttActivePeersMax; ++j) {
+          const unsigned idx = (start + j) % kHttActivePeersMax;
+          if (rx.activePeers[idx].vdevId != 0u) {
+            slot = int(idx);
+            break;
+          }
+        }
+        if (slot < 0) slot = int(start);
+      }
       rx.activePeers[slot] = entry;
       rx.activePeerUsed[slot] = true;
       HttPeerMap &p = rx.peer[rx.peerEvents % kHttPeerMapsKept];
@@ -337,12 +350,13 @@ inline void httReceive(HttRx &rx, const uint8_t *payload, uint32_t length)
       bool matched = false;
       for (unsigned i = 0; i < kHttActivePeersMax; ++i) {
         if (rx.activePeerUsed[i] && rx.activePeers[i].peerId == peerId) {
-          vdevId = rx.activePeers[i].vdevId;
-          for (unsigned k = 0; k < 6; ++k) mac[k] = rx.activePeers[i].mac[k];
+          if (!matched) {
+            vdevId = rx.activePeers[i].vdevId;
+            for (unsigned k = 0; k < 6; ++k) mac[k] = rx.activePeers[i].mac[k];
+          }
           rx.activePeerUsed[i] = false;
           renew(rx.activePeers[i]);
           matched = true;
-          break;
         }
       }
       // Legacy PEER_UNMAP (0x04) may carry MAC in words 1..2 if the peer map predates activePeers tracking.

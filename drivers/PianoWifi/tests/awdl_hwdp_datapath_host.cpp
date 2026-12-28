@@ -86,7 +86,7 @@ static std::vector<uint8_t> makeIpv6Eth(const uint8_t dst[6], const uint8_t src[
 }
 
 static void fillRxBuf(HttRx &rx, uint32_t cookie, const uint8_t *data, uint32_t len, uint32_t decap,
-                      bool firstMsdu, bool lastMsdu, uint32_t pad = 0u)
+                      bool firstMsdu, bool lastMsdu, uint32_t pad = 0u, uint16_t peerId = 0u, uint8_t tid = 0u)
 {
   uint8_t *va = rx.refillVa[cookie];
   std::memset(va, 0, kRxBufferBytes);
@@ -98,6 +98,9 @@ static void fillRxBuf(HttRx &rx, uint32_t cookie, const uint8_t *data, uint32_t 
   va[kRxDescInfo5 + 1u] = uint8_t((info5 >> 8u) & 0xffu);
   put32(va + kRxDescInfo10, len & kRxDescMsduLenMask);
   put32(va + kRxDescInfo11, decap << kRxDescDecapShift);
+  va[kRxDescPeerId] = uint8_t(peerId & 0xffu);
+  va[kRxDescPeerId + 1u] = uint8_t((peerId >> 8u) & 0xffu);
+  put32(va + kRxDescMpduInfo2, (uint32_t(tid) & kRxDescTidMask) << kRxDescTidShift);
   std::memcpy(va + kRxDescBytes + pad, data, len);
 }
 
@@ -306,6 +309,25 @@ static void testTclBank1AndCrossPollAmsdu()
   dpPoll(dp, io, deliver);
   CHECK(gotAwdlTags.size() == 5u && gotAwdlTags.back() == 0xa5u);
   CHECK(dp.st.awdlRxFrames == 5u);
+
+  // Verify cross-peer / cross-TID RAW A-MSDU continuation buffers cannot splice onto peer 7 / TID 0's header.
+  fillRxBuf(rx, slot, awdlSubPayloads[0].data(), uint32_t(awdlSubPayloads[0].size()), kRxDecapRaw, true, false, 0u, 7u, 0u);
+  postReo(dp, slot, slot, uint32_t(awdlSubPayloads[0].size()), true, false);
+  ++slot;
+  fillRxBuf(rx, slot, awdlSubPayloads[1].data(), uint32_t(awdlSubPayloads[1].size()), kRxDecapRaw, false, false, 0u, 9u, 0u);
+  postReo(dp, slot, slot, uint32_t(awdlSubPayloads[1].size()), false, false);
+  ++slot;
+  fillRxBuf(rx, slot, awdlSubPayloads[2].data(), uint32_t(awdlSubPayloads[2].size()), kRxDecapRaw, false, false, 0u, 7u, 3u);
+  postReo(dp, slot, slot, uint32_t(awdlSubPayloads[2].size()), false, false);
+  ++slot;
+  fillRxBuf(rx, slot, awdlSubPayloads[3].data(), uint32_t(awdlSubPayloads[3].size()), kRxDecapRaw, false, true, 0u, 7u, 0u);
+  postReo(dp, slot, slot, uint32_t(awdlSubPayloads[3].size()), false, true);
+  ++slot;
+  *dp.reo.theirs = slot * dp.reo.words;
+  gotAwdlTags.clear();
+  dpPoll(dp, io, deliver);
+  CHECK(gotAwdlTags.size() == 2u && gotAwdlTags[0] == 0x90u && gotAwdlTags[1] == 0x93u);
+  CHECK(!dp.awdlAmsdu.active);
 
   // Test WBM2SW3 (dp.rel3 RXDMA) & REO2SW0 (dp.reoExc) delivery of ADDBA Request (Category 3) while dropping FCS errors
   uint8_t addbaReq[kBaAddbaFrameBytes + 4u] = {};
