@@ -379,6 +379,7 @@ void readArgs()
 }
 
 uint64_t nowMs();
+uint64_t nowUs();
 
 // 2026-11-20 (WIFI-DEAF-REJOIN.md): how the last association ended when it was not ours (StaDisconnect; 0: ours or none). The
 // next join then scans before its choice.
@@ -4813,6 +4814,8 @@ struct AwdlLadderScratch {
   };
   piano_awdl_status statusSnap;
   awdl::AwdlEthSlot rxBatch[128];
+  const uint8_t *rxBatchPtrs[128];
+  uint32_t rxBatchLens[128];
   RawActionSlot rawActionBatch[4];
   uint8_t actionBuf[awdl::kAwdlFrameMax];
   uint32_t baDescSeq = 0;
@@ -4949,7 +4952,9 @@ void awdlEngineQuiesce()
 
 extern "C" int piano_wifi_net_awdl_attach(const struct piano_wifi_net_awdl_client *client)
 {
-  if (!client || client->version != PIANO_WIFI_NET_AWDL_VERSION) return EINVAL;
+  if (!client || (client->version != PIANO_WIFI_NET_AWDL_VERSION && client->version != PIANO_WIFI_NET_AWDL_VERSION_BATCH)) {
+    return EINVAL;
+  }
   if (!gArgs.awdl || !gAwdlRt || !gAwdlLock || !gAwdlCallLock) return ENODEV;
   IOLockLock(gAwdlCallLock);
   IOLockLock(gAwdlLock);
@@ -4958,7 +4963,16 @@ extern "C" int piano_wifi_net_awdl_attach(const struct piano_wifi_net_awdl_clien
     IOLockUnlock(gAwdlCallLock);
     return EBUSY;
   }
-  gAwdlClient = *client;
+  gAwdlClient = piano_wifi_net_awdl_client{};
+  gAwdlClient.version = client->version;
+  gAwdlClient.ctx = client->ctx;
+  gAwdlClient.rx_eth = client->rx_eth;
+  gAwdlClient.state_changed = client->state_changed;
+  gAwdlClient.action_rx = client->action_rx;
+  gAwdlClient.bt_coex = client->bt_coex;
+  if (client->version >= PIANO_WIFI_NET_AWDL_VERSION_BATCH) {
+    gAwdlClient.rx_eth_batch = client->rx_eth_batch;
+  }
   gAwdlClientAttached = true;
   IOLockUnlock(gAwdlLock);
   IOLockUnlock(gAwdlCallLock);
@@ -5054,11 +5068,23 @@ extern "C" int piano_wifi_net_awdl_tx_mbuf(void *ctx, mbuf_t packet, uint32_t le
     IOLockUnlock(gAwdlLock);
     return ENOBUFS;
   }
-  if (mbuf_copydata(packet, 0, length, gAwdlRt->ethDecapScratch) != 0) {
-    IOLockUnlock(gAwdlLock);
-    return EFAULT;
+  const uint64_t tsUs = nowUs();
+  const uint64_t tsMs = tsUs / 1000ULL;
+  bool ok = false;
+  if (gAwdlRt->hwdp.isActive() && length > 100u) {
+    // Fast path: bulk data (>100 B, cannot be a pure TCP ACK) copies directly into txRing[txTail] (zero scratch copy).
+    if (mbuf_copydata(packet, 0, length, gAwdlRt->txRing[gAwdlRt->txTail].frame) != 0) {
+      IOLockUnlock(gAwdlLock);
+      return EFAULT;
+    }
+    ok = gAwdlRt->commitDirectBulkTx(length, tsMs, tsUs);
+  } else {
+    if (mbuf_copydata(packet, 0, length, gAwdlRt->ethDecapScratch) != 0) {
+      IOLockUnlock(gAwdlLock);
+      return EFAULT;
+    }
+    ok = gAwdlRt->enqueueTxEth(gAwdlRt->ethDecapScratch, length, tsMs, tsUs);
   }
-  const bool ok = gAwdlRt->enqueueTxEth(gAwdlRt->ethDecapScratch, length, nowMs());
   IOLockUnlock(gAwdlLock);
   if (ok && gTxLock && gTxQueue) {
     IOLockLock(gTxLock);
@@ -5078,7 +5104,8 @@ extern "C" int piano_wifi_net_awdl_tx(const uint8_t *frame, uint32_t length)
     IOLockUnlock(gAwdlLock);
     return ENETDOWN;
   }
-  const bool ok = gAwdlRt->enqueueTxEth(frame, length, nowMs());
+  const uint64_t tsUs = nowUs();
+  const bool ok = gAwdlRt->enqueueTxEth(frame, length, tsUs / 1000ULL, tsUs);
   IOLockUnlock(gAwdlLock);
   if (ok && gTxLock && gTxQueue) {
     IOLockLock(gTxLock);
@@ -5931,21 +5958,27 @@ void waitForTx(bool blocked)
 {
   if (!gTxLock || !gTxQueue) { IOSleep(2); return; }
   const uint64_t now = nowMs();
-  const bool awdlHot = gAwdlRt && (gAwdlRt->hwdp.isActive() || gAwdlRt->txCount > 0u || gAwdlRt->rxCount > 0u);
+  const bool awdlHasTx = gAwdlRt && gAwdlRt->hasPendingTxAtomic();
+  const bool awdlHasRx = gAwdlRt && gAwdlRt->hasPendingRxAtomic();
+  const bool awdlActive = gAwdlRt && gAwdlRt->hwdpActiveAtomic();
+  const bool awdlHeldAckOnly = gAwdlRt && gAwdlRt->onlyHeldAckAtomic();
+  const bool awdlHot = awdlActive || awdlHasTx || awdlHasRx;
   const bool lowLatency = awdlHot || gStaThroughputHigh || (gLastDpActivityMs && now < gLastDpActivityMs + 50u);
   IOLockLock(gTxLock);
   if (netShouldWait(*gTxQueue, blocked)) {
     const bool awdlTxNow =
-        gAwdlRt && gAwdlRt->hwdp.isActive() &&
-        ((gAwdlRt->txCount > 0u && !gAwdlRt->hwdpOnlyHeldAck) ||
+        awdlActive &&
+        ((awdlHasTx && !awdlHeldAckOnly) ||
          (gAwdlRt->retryCount > 0u && now >= gAwdlRt->hwdpRetryBackoffUntilMs));
-    if (dpTrafficPending(gDp) || (gAwdlRt && (gAwdlRt->rxCount > 0u || awdlTxNow))) {
+    if (dpTrafficPending(gDp) || awdlHasRx || awdlTxNow) {
       IOLockUnlock(gTxLock);
       return;
     }
     uint64_t deadline;
-    // Adaptive low-latency poll (250 us while traffic is active, 2 ms when idle) removes the 2 ms RX/TX stall floor.
-    if (lowLatency) clock_interval_to_deadline(250, kMicrosecondScale, &deadline);
+    // Adaptive low-latency poll (125 us when only a coalesced pure ACK is pending, 250 us while traffic is active,
+    // 2 ms when idle) keeps ACK hold-off bounded to <= 250 us without busy-spinning.
+    if (awdlHeldAckOnly) clock_interval_to_deadline(125, kMicrosecondScale, &deadline);
+    else if (lowLatency) clock_interval_to_deadline(250, kMicrosecondScale, &deadline);
     else clock_interval_to_deadline(2, kMillisecondScale, &deadline);
     gTxWaiting = !blocked;
     IOLockSleepDeadline(gTxLock, gTxQueue, deadline, THREAD_UNINT);
@@ -6587,9 +6620,7 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
     gAwdlRt->hwdpBaSettledMs = 0u;
     gAwdlRt->hwdpReoRemoveSent = false;
     gAwdlRt->hwdpLowLatApplied = false;
-    gAwdlRt->hwdpFwAddbaTries = 0u;
-    gAwdlRt->hwdpFwAddbaNextMs = 0u;
-    gAwdlRt->hwdpOnlyHeldAck = false;
+    __atomic_store_n(&gAwdlRt->hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
     gAwdlRt->hwdpFwTxRate = 0u;
     gAwdlRt->hwdpAnchorPeerId = 0xffffu;
     gAwdlRt->hwdpDataPeerId = 0xffffu;
@@ -6825,31 +6856,46 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       (void)sendWmiPaced(assocBuildVdevSetParam(rw, gAwdlWmiOut, sizeof(gAwdlWmiOut), vid, kWmiVdevParamChwidth, 2u));
     }
     (void)sendWmiPaced(assocBuildVdevSetParam(rw, gAwdlWmiOut, sizeof(gAwdlWmiOut), vid, kWmiVdevParamFixedRate, rc));
+    // Re-assert 400 ns SGI, LDPC, and 9 us short slot time AFTER FIXED_RATE (matching ath11k/ath12k set_rate_params)
+    // so firmware never falls back to 800 ns LGI (780 Mbps vs 866.7 Mbps).
+    (void)sendWmiPaced(assocBuildVdevSetParam(rw, gAwdlWmiOut, sizeof(gAwdlWmiOut), vid, kWmiVdevParamSgi, 1u));
+    (void)sendWmiPaced(assocBuildVdevSetParam(rw, gAwdlWmiOut, sizeof(gAwdlWmiOut), vid, kWmiVdevParamLdpc, 1u));
+    (void)sendWmiPaced(assocBuildVdevSetParam(rw, gAwdlWmiOut, sizeof(gAwdlWmiOut), vid,
+                                              kWmiVdevParamSlotTime, kWmiSlotTimeShort));
     IOLockLock(gAwdlLock);
     gAwdlRt->hwdpRateApplied = wantRateLevel;
     IOLockUnlock(gAwdlLock);
   }
-  if (staDozeChanged && gSta.vdevUp) {
+  if (!gSta.vdevUp) {
+    if (gAwdlRt->hwdpStaDozeApplied != 0u) {
+      IOLockLock(gAwdlLock);
+      gAwdlRt->hwdpStaDozeApplied = 0u;
+      IOLockUnlock(gAwdlLock);
+    }
+  } else if (staDozeChanged) {
     WmiWriter sw;
     const uint32_t sv = gLink.options.vdevId;
+    bool dozeOk = false;
     if (wantStaDoze == 1u) {
-      (void)sendWmiPaced(assocBuildStaPsParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
-                                              kWmiStaPsParamInactivityTime, 5u));
-      (void)sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
-                                                kWmiVdevParamListenInterval, 3u));
-      (void)sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
-                                                kWmiVdevParamDtimPolicy, kWmiDtimPolicyIgnore));
+      dozeOk = sendWmiPaced(assocBuildStaPsParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
+                                                 kWmiStaPsParamInactivityTime, 5u)) &&
+               sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
+                                                   kWmiVdevParamListenInterval, 3u)) &&
+               sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
+                                                   kWmiVdevParamDtimPolicy, kWmiDtimPolicyIgnore));
     } else {
-      (void)sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
-                                                kWmiVdevParamDtimPolicy, kWmiDtimPolicyNormal));
-      (void)sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
-                                                kWmiVdevParamListenInterval, 1u));
-      (void)sendWmiPaced(assocBuildStaPsParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
-                                              kWmiStaPsParamInactivityTime, 200u));
+      dozeOk = sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
+                                                   kWmiVdevParamDtimPolicy, kWmiDtimPolicyNormal)) &&
+               sendWmiPaced(assocBuildVdevSetParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
+                                                   kWmiVdevParamListenInterval, 1u)) &&
+               sendWmiPaced(assocBuildStaPsParam(sw, gAwdlWmiOut, sizeof(gAwdlWmiOut), sv,
+                                                 kWmiStaPsParamInactivityTime, 200u));
     }
-    IOLockLock(gAwdlLock);
-    gAwdlRt->hwdpStaDozeApplied = wantStaDoze;
-    IOLockUnlock(gAwdlLock);
+    if (dozeOk) {
+      IOLockLock(gAwdlLock);
+      gAwdlRt->hwdpStaDozeApplied = wantStaDoze;
+      IOLockUnlock(gAwdlLock);
+    }
   }
   if (hwdpOp != awdl::HwdpOp::kNone) {
     if (hwdpOp == awdl::HwdpOp::kTeardownReoLocal) {
@@ -6901,9 +6947,7 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       gAwdlRt->hwdpRateBadStreak = 0u;
       gAwdlRt->hwdpRateGoodStreak = 0u;
       gAwdlRt->hwdpRateCheckMs = 0u;
-      gAwdlRt->hwdpFwAddbaTries = 0u;
-      gAwdlRt->hwdpFwAddbaNextMs = 0u;
-      gAwdlRt->hwdpOnlyHeldAck = false;
+      __atomic_store_n(&gAwdlRt->hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
       gAwdlRt->hwdpFwTxRate = 0u;
       gAwdlRt->hwdp.delbaWaitPending = sentDelba;
       gAwdlRt->hwdp.onOpDone(hwdpOp, true, now);
@@ -6941,8 +6985,6 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       }
       if (hwdpOp == awdl::HwdpOp::kSendAnchorPeerCreate || hwdpOp == awdl::HwdpOp::kSendPeerCreateTdls) {
         gAwdlRt->hwdpPeerMapSeq = gHtt.peerMaps;
-      } else if (hwdpOp == awdl::HwdpOp::kSendPeerDelete || hwdpOp == awdl::HwdpOp::kSendAnchorDelete) {
-        gAwdlRt->hwdpPeerUnmapSeq = gHtt.peerUnmaps;
       }
       WmiWriter hw;
       const uint32_t hwn = gAwdlRt->hwdp.buildWmi(hwdpOp, hw, gAwdlWmiOut, sizeof(gAwdlWmiOut), kWmiPdevIdSoc,
@@ -7145,9 +7187,45 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
   }
   (void)gAwdlRt->stepBlindChannelBreath(staAssoc, staFreqMhz, gAwdlRt->rxCount, now);
 
+  // 3a. Deliver queued HWDP RX bursts in a single batched ifnet_input() chain BEFORE flushing HWDP TX so any
+  // synchronous TCP ACKs generated by XNU transmit in the exact same turn without extra loop latency.
+  auto deliverAwdlRxBatch = [&]() {
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+      uint32_t batchCount = 0u;
+      IOLockLock(gAwdlLock);
+      while (gAwdlRt->rxCount > 0u && batchCount < 128u) {
+        gAwdlLadder->rxBatch[batchCount] = gAwdlRt->rxRing[gAwdlRt->rxHead];
+        gAwdlLadder->rxBatchPtrs[batchCount] = gAwdlLadder->rxBatch[batchCount].frame;
+        gAwdlLadder->rxBatchLens[batchCount] = gAwdlLadder->rxBatch[batchCount].len;
+        ++batchCount;
+        gAwdlRt->rxHead = (gAwdlRt->rxHead + 1u) % awdl::kAwdlRxRingSlots;
+        __atomic_store_n(&gAwdlRt->rxCount, gAwdlRt->rxCount - 1u, __ATOMIC_RELEASE);
+      }
+      IOLockUnlock(gAwdlLock);
+      if (!batchCount) break;
+      IOLockLock(gAwdlCallLock);
+      if (gAwdlClientAttached) {
+        if (gAwdlClient.rx_eth_batch) {
+          gAwdlClient.rx_eth_batch(gAwdlClient.ctx, gAwdlLadder->rxBatchPtrs, gAwdlLadder->rxBatchLens, batchCount);
+        } else if (gAwdlClient.rx_eth) {
+          for (uint32_t i = 0u; i < batchCount; ++i) {
+            gAwdlClient.rx_eth(gAwdlClient.ctx, gAwdlLadder->rxBatch[i].frame, gAwdlLadder->rxBatch[i].len);
+          }
+        }
+      }
+      IOLockUnlock(gAwdlCallLock);
+    }
+  };
+  if (gAwdlRt->rxCount > 0u) {
+    IOLockUnlock(gAwdlLock);
+    deliverAwdlRxBatch();
+    IOLockLock(gAwdlLock);
+  }
+
   // 3b. Phase 2B HWDP fast unicast TX batch over TCL Bank 1 (24B Native Wi-Fi FC=0x08, hardware inserts QoS Ctl).
-  // Pure cumulative TCP ACK coalescing (3 ms / 16-pkt hold-off) eliminates half-duplex ACK queue bufferbloat.
-  gAwdlRt->hwdpOnlyHeldAck = false;
+  // Sub-millisecond pure cumulative TCP ACK coalescing (250 us / 12-pkt hold-off) eliminates half-duplex ACK
+  // bufferbloat without adding 1 ms coarse-tick RTT inflation, and zero-copy dpSendAwdlRawDirect writes directly into DMA.
+  __atomic_store_n(&gAwdlRt->hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
   if (awdlWantOn && gAwdlRt->hwdp.isActive() && gDp.awdlTxReady) {
     (void)dpReapTx(gDp, gChipIo);
   }
@@ -7155,9 +7233,10 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
     uint32_t hwdpSent = 0u;
     uint32_t heldAcks = 0u;
     uint32_t idx = 0u;
-    constexpr uint32_t ackHoldMs = 1u;
-    constexpr uint32_t ackMaxCoal = 16u;
-    constexpr uint32_t maxInFlight = 256u;
+    const uint64_t nowUsNow = ::nowUs();
+    constexpr uint64_t ackHoldUs = 250u;
+    constexpr uint32_t ackMaxCoal = 12u;
+    constexpr uint32_t maxInFlight = 448u;  // keeps 63 TCL descriptors + 575 TX buffers reserved for en0
     while (idx < gAwdlRt->txCount && hwdpSent < maxInFlight && gDp.awdlInFlight < maxInFlight) {
       const uint32_t slotIdx = (gAwdlRt->txHead + idx) % awdl::kAwdlTxRingSlots;
       const awdl::AwdlEthSlot &slot = gAwdlRt->txRing[slotIdx];
@@ -7166,16 +7245,17 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
         ++idx;
         continue;
       }
-      if (slot.isPureAck != 0u && slot.ackCoalesced < ackMaxCoal && now < slot.queuedMs + ackHoldMs) {
+      if (slot.isPureAck != 0u && slot.ackCoalesced < ackMaxCoal && nowUsNow < slot.queuedUs + ackHoldUs) {
         ++heldAcks;
         ++idx;
         continue;
       }
-      const uint16_t seq12 = gAwdlRt->roc.dot11Seq++;
-      const uint32_t flen =
-          awdl::encapEthToDot11Data(slot.frame, slot.len, gAwdlRt->selfMac, seq12, gAwdlRt->dot11Scratch,
-                                    sizeof(gAwdlRt->dot11Scratch), false);
-      if (flen && dpSendAwdlRawDeferred(gDp, gChipIo, gAwdlRt->dot11Scratch, flen, 0u, 0u)) {
+      const uint16_t seq12 = gAwdlRt->roc.dot11Seq;
+      const bool sent = dpSendAwdlRawDirect(gDp, gChipIo, 0u, 0u, [&](uint8_t *dst, uint32_t cap) -> uint32_t {
+        return awdl::encapEthToDot11Data(slot.frame, slot.len, gAwdlRt->selfMac, seq12, dst, cap, false);
+      });
+      if (sent) {
+        ++gAwdlRt->roc.dot11Seq;
         const bool isBulkTx = slot.len > 512u;
         gAwdlRt->removeTxAt(idx);
         ++gAwdlRt->txUcCount;
@@ -7195,7 +7275,8 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       dpFlushTcl(gDp, gChipIo);
       gLastDpActivityMs = now;
     }
-    gAwdlRt->hwdpOnlyHeldAck = (hwdpSent == 0u && heldAcks > 0u && heldAcks == gAwdlRt->txCount);
+    __atomic_store_n(&gAwdlRt->hwdpOnlyHeldAck,
+                     (hwdpSent == 0u && heldAcks > 0u && heldAcks == gAwdlRt->txCount), __ATOMIC_RELEASE);
   }
 
   // 3c. While HWDP vdev 3 owns the radio, send only PSF/MIF & Action frames on vdev 3 with freq=0 (STA vdev's own channel).
@@ -7466,9 +7547,12 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
     note("awdl: blind-channel breath pause (250 ms) after >4.5 s on ch %u", dot11ChannelOfFreq(staFreqMhz));
   }
   while (gAwdlRt->rxCount > 0u && batchCount < 128u) {
-    gAwdlLadder->rxBatch[batchCount++] = gAwdlRt->rxRing[gAwdlRt->rxHead];
+    gAwdlLadder->rxBatch[batchCount] = gAwdlRt->rxRing[gAwdlRt->rxHead];
+    gAwdlLadder->rxBatchPtrs[batchCount] = gAwdlLadder->rxBatch[batchCount].frame;
+    gAwdlLadder->rxBatchLens[batchCount] = gAwdlLadder->rxBatch[batchCount].len;
+    ++batchCount;
     gAwdlRt->rxHead = (gAwdlRt->rxHead + 1u) % awdl::kAwdlRxRingSlots;
-    --gAwdlRt->rxCount;
+    __atomic_store_n(&gAwdlRt->rxCount, gAwdlRt->rxCount - 1u, __ATOMIC_RELEASE);
   }
   gAwdlRt->fillStatus(gAwdlLadder->statusSnap, now);
   const bool ch6Now = gAwdlLadder->statusSnap.ch6_active != 0u;
@@ -7497,9 +7581,12 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       batchCount = 0u;
       IOLockLock(gAwdlLock);
       while (gAwdlRt->rxCount > 0u && batchCount < 128u) {
-        gAwdlLadder->rxBatch[batchCount++] = gAwdlRt->rxRing[gAwdlRt->rxHead];
+        gAwdlLadder->rxBatch[batchCount] = gAwdlRt->rxRing[gAwdlRt->rxHead];
+        gAwdlLadder->rxBatchPtrs[batchCount] = gAwdlLadder->rxBatch[batchCount].frame;
+        gAwdlLadder->rxBatchLens[batchCount] = gAwdlLadder->rxBatch[batchCount].len;
+        ++batchCount;
         gAwdlRt->rxHead = (gAwdlRt->rxHead + 1u) % awdl::kAwdlRxRingSlots;
-        --gAwdlRt->rxCount;
+        __atomic_store_n(&gAwdlRt->rxCount, gAwdlRt->rxCount - 1u, __ATOMIC_RELEASE);
       }
       IOLockUnlock(gAwdlLock);
       if (!batchCount) break;
@@ -7515,9 +7602,13 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
             }
           }
         }
-        for (uint32_t i = 0u; i < batchCount; ++i) {
-          if (gAwdlClient.rx_eth) {
-            gAwdlClient.rx_eth(gAwdlClient.ctx, gAwdlLadder->rxBatch[i].frame, gAwdlLadder->rxBatch[i].len);
+        if (batchCount) {
+          if (gAwdlClient.rx_eth_batch) {
+            gAwdlClient.rx_eth_batch(gAwdlClient.ctx, gAwdlLadder->rxBatchPtrs, gAwdlLadder->rxBatchLens, batchCount);
+          } else if (gAwdlClient.rx_eth) {
+            for (uint32_t i = 0u; i < batchCount; ++i) {
+              gAwdlClient.rx_eth(gAwdlClient.ctx, gAwdlLadder->rxBatch[i].frame, gAwdlLadder->rxBatch[i].len);
+            }
           }
         }
         if (!didActionAndState) {
@@ -7563,12 +7654,11 @@ __attribute__((noinline)) void publishPerfTelemetry(IOService *owner, uint64_t n
     const unsigned rxBw = (ri12 >> 18u) & 0x7u;
     const unsigned rxSs = (ri12 >> 24u) & 0x7fu;
     snprintf(hwdpBuf, sizeof hwdpBuf,
-             "state=%u freq=%u bw=%u vht80=%u bank1=%u tx=%u rx=%u ackc=%u delba=%u fwba=%u txba=%u/%u/%u "
+             "state=%u freq=%u bw=%u vht80=%u bank1=%u tx=%u rx=%u ackc=%u delba=%u txba=%u/%u/%u "
              "atqm=%u/%u/%u(%u) ba=%u/%u(%u/%u/%u/%u) rxphy=%u/%u/%u/%u ko=%u/%u sw=%u pf=%u drop=%llu up=%u/%u areo=%u/%u ereo=%u/%u cb=%u(%u,%u)",
              unsigned(h.state), h.activeFreqMhz, unsigned(h.activeBwMhz), h.shouldAdvertiseVht80() ? 1u : 0u,
              gDp.awdlTxReady ? 1u : 0u, gDp.st.awdlTxFrames, gDp.st.awdlRxFrames,
              gAwdlRt->txAckCoalesced, gAwdlRt->hwdpDelbaSent,
-             gAwdlRt->hwdpFwAddbaCount,
              gAwdlRt->hwdpTxAddbaEvt, gAwdlRt->hwdpTxAddbaLastSt, gAwdlRt->hwdpTxDelbaEvt,
              gDp.st.awdlTxAcked, gDp.st.awdlTxNotAcked, gDp.st.awdlTxFwRel, gDp.st.awdlTxLastReason,
              gAwdlRt->ba.baRxOkCount(), gAwdlRt->ba.baTxOkCount(),
@@ -7638,18 +7728,25 @@ __attribute__((noinline)) void ladderReset()
   renew(gSta);
   for (StaDma &f : gStaFrames) renew(f);
   renew(gAwdlTxDma);
-  renew(gAwdlHwdpReoq);
   gHtt.errDstOwned = false;
   if (gArgs.awdl && gAwdlRt && gAwdlLock) {
     IOLockLock(gAwdlLock);
+    gAwdlRt->hwdp.forceIdle();
     gAwdlRt->mon.forceOff();
     gAwdlRt->roc.forceDisabled();
     gAwdlRt->ba.reset();
     gAwdlRt->dedup.reset();
+    gAwdlRt->clearBulkPeers();
+    gAwdlRt->clearRetryRing();
     gAwdlRt->sw2wbm = {};
     gAwdlRt->hwdpActive = false;
     gAwdlRt->hwdpFreqMhz = 0u;
     gAwdlRt->hwdpBwMhz = 0u;
+    gAwdlRt->hwdpLockedFreqMhz = 0u;
+    gAwdlRt->hwdpPendingFreqMhz = 0u;
+    gAwdlRt->hwdpPendingFreqAtMs = 0u;
+    gAwdlRt->hwdpBaSettledMs = 0u;
+    gAwdlRt->hwdpReoRemoveSent = false;
     gAwdlRt->hwdpLowLatApplied = false;
     gAwdlRt->hwdpStaDozeApplied = 0u;
     gAwdlRt->hwdpRateLevel = 0u;
@@ -7657,8 +7754,14 @@ __attribute__((noinline)) void ladderReset()
     gAwdlRt->hwdpRateBadStreak = 0u;
     gAwdlRt->hwdpRateGoodStreak = 0u;
     gAwdlRt->hwdpRateCheckMs = 0u;
-    gAwdlRt->txHead = gAwdlRt->txTail = gAwdlRt->txCount = gAwdlRt->heldPureAckCount = gAwdlRt->txMgmtRouteCount = 0u;
-    gAwdlRt->rxHead = gAwdlRt->rxTail = gAwdlRt->rxCount = 0u;
+    gAwdlRt->hwdpAnchorPeerId = 0xffffu;
+    gAwdlRt->hwdpDataPeerId = 0xffffu;
+    gAwdlRt->hwdpKickoutPending = false;
+    __atomic_store_n(&gAwdlRt->hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
+    gAwdlRt->txHead = gAwdlRt->txTail = gAwdlRt->heldPureAckCount = gAwdlRt->txMgmtRouteCount = 0u;
+    __atomic_store_n(&gAwdlRt->txCount, 0u, __ATOMIC_RELEASE);
+    gAwdlRt->rxHead = gAwdlRt->rxTail = 0u;
+    __atomic_store_n(&gAwdlRt->rxCount, 0u, __ATOMIC_RELEASE);
     gAwdlRt->afHead = gAwdlRt->afTail = gAwdlRt->afCount = 0u;
     IOLockUnlock(gAwdlLock);
   }
@@ -7956,8 +8059,8 @@ int level7(IOService *owner)
     }
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     // Pitfall 7: never drop into IOSleep(20) while AWDL HWDP or active AirDrop traffic is running offline.
-    const bool awdlBusyOffline = gAwdlRt && (gAwdlRt->hwdp.isActive() || !gAwdlRt->hwdp.isIdle() ||
-                                             gAwdlRt->txCount > 0u || gAwdlRt->rxCount > 0u);
+    const bool awdlBusyOffline = gAwdlRt && (gAwdlRt->hwdpNotIdleAtomic() ||
+                                             gAwdlRt->hasPendingTxAtomic() || gAwdlRt->hasPendingRxAtomic());
     if (gL8.on && awdlBusyOffline) waitForTx(false);
     else IOSleep(20);
   }
@@ -8044,8 +8147,6 @@ int level7(IOService *owner)
     }
     phyTurn(owner, now, stopping);
     baTurn(now, stopping);
-    if (gArgs.awdl) awdlEngineTurn(now, stopping || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0);
-    publishPerfTelemetry(owner, now);
     const bool timedDrop = gArgs.dropTest && !gDropDone && firstOpenAt &&
                            now >= firstOpenAt + uint64_t(gArgs.dropTest) * 1000;
     if (!stopping && gSta.step == kStaAssociated && gSta.authorized &&
@@ -8098,6 +8199,10 @@ int level7(IOService *owner)
     if (generation == request.generation && !stopping)
       recordAppleJoin(generation, staAppleAssociateResult(gSta), nowMs());
     const bool txBlocked = gArgs.level >= 8 && level8Turn(now);
+    // Run AWDL engine right after linkRun() + level8Turn() so fresh REO RX bursts are delivered to awdl0
+    // and synchronous TCP ACKs flush to TCL Bank 1 in the exact same turn.
+    if (gArgs.awdl) awdlEngineTurn(now, stopping || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0);
+    publishPerfTelemetry(owner, now);
     // The root-only profile file, read by the kext itself while the join waits (a RAM probe's Data may have no helper): when
     // there is one, it is the profile's source (§13.2); the sysctl is the way in without one.
     if (!gSta.profileSet && gArgs.l7file && gSta.step == kStaProfileWait && now >= nextFileTry && gProfileLock) {
@@ -8137,8 +8242,8 @@ int level7(IOService *owner)
       why = "the chip died";
       break;
     }
-    const bool awdlBusyWait = gAwdlRt && (gAwdlRt->hwdp.isActive() || !gAwdlRt->hwdp.isIdle() ||
-                                          gAwdlRt->txCount > 0u || gAwdlRt->rxCount > 0u);
+    const bool awdlBusyWait = gAwdlRt && (gAwdlRt->hwdpNotIdleAtomic() ||
+                                          gAwdlRt->hasPendingTxAtomic() || gAwdlRt->hasPendingRxAtomic());
     if (gL8.on && (gSta.step != kStaProfileWait || awdlBusyWait)) waitForTx(txBlocked);
     else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
   }

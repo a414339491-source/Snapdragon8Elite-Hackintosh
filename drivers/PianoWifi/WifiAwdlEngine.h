@@ -2610,6 +2610,16 @@ struct AwdlHwdpEngine {
     piano_awdl_memset(peerMac, 0, 6u);
   }
 
+  // Hard reset on chip power-down / ladderReset() so rebooted firmware never sees stale vdev 3 state.
+  void forceIdle()
+  {
+    finishIdle(0u);
+    lastTeardownMs = 0u;
+    lastTeardownWasChSwitch = false;
+    stateEnteredMs = 0u;
+    lastActivityMs = 0u;
+  }
+
   PIANO_AWDL_ENG_NOINLINE HwdpOp step(const StepContext &ctx)
   {
     if (!enabled) {
@@ -3155,6 +3165,7 @@ struct AwdlEthSlot {
   uint8_t isPureAck = 0;
   uint8_t isMgmtRoute = 0;
   uint64_t queuedMs = 0;
+  uint64_t queuedUs = 0;
   uint8_t frame[kAwdlEthMax];
 };
 
@@ -3313,14 +3324,11 @@ struct AwdlHwRuntime {
   uint32_t bulkUcCount = 0;
   uint64_t bulkUcLastMs = 0;
   uint8_t bulkUcPeer[6] = {};
-  uint64_t xferPeerLastMs = 0;
-  uint8_t xferPeerMac[6] = {};
   uint32_t hwdpLockedFreqMhz = 0;
   uint32_t hwdpPendingFreqMhz = 0;
   uint64_t hwdpPendingFreqAtMs = 0;
   uint64_t hwdpBaSettledMs = 0;
   uint32_t hwdpPeerMapSeq = 0;
-  uint32_t hwdpPeerUnmapSeq = 0;
   uint32_t hwdpReoRemoved = 0;
   bool hwdpReoRemoveSent = false;
   bool hwdpLowLatApplied = false;
@@ -3331,12 +3339,9 @@ struct AwdlHwRuntime {
   uint8_t hwdpRateGoodStreak = 0;
   uint64_t hwdpRateCheckMs = 0;
   uint32_t hwdpRateLastAcked = 0, hwdpRateLastNotAcked = 0;
-  uint8_t hwdpFwAddbaTries = 0;
-  uint64_t hwdpFwAddbaNextMs = 0;
   bool hwdpOnlyHeldAck = false;
   uint32_t hwdpDelbaSent = 0;
   uint32_t hwdpDelbaComplSeq = 0;
-  uint32_t hwdpFwAddbaCount = 0;
   uint32_t hwdpTxAddbaEvt = 0, hwdpTxDelbaEvt = 0, hwdpTxAddbaLastSt = 0;
   uint32_t hwdpFwTxRate = 0, hwdpFwTxFrames = 0, hwdpFwRetries = 0, hwdpFwFailures = 0;
   uint32_t hwdpMgmtTxOk = 0, hwdpMgmtTxFail = 0, hwdpMgmtLastSt = 0;
@@ -3358,11 +3363,12 @@ struct AwdlHwRuntime {
   };
   BulkPeerSlot bulkPeers[kAwdlBulkPeersMax];
 
-  void noteXferPeer(const uint8_t peer[6], uint64_t nowMs)
+  void clearBulkPeers()
   {
-    if (!peer || (peer[0] & 0x01u) != 0u || !wmiMacUsable(peer)) return;
-    piano_awdl_memcpy(xferPeerMac, peer, 6u);
-    xferPeerLastMs = nowMs;
+    for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) bulkPeers[i] = BulkPeerSlot{};
+    bulkUcCount = 0u;
+    bulkUcLastMs = 0u;
+    piano_awdl_memset(bulkUcPeer, 0, 6u);
   }
 
   bool hasXferPeer(uint64_t nowMs, uint8_t outMac[6]) const
@@ -3412,7 +3418,6 @@ struct AwdlHwRuntime {
     s.lastMs = nowMs;
     if (s.frames >= kAwdlBulkMinFrames && s.bytes >= kAwdlBulkMinBytes) {
       s.qualified = true;
-      noteXferPeer(peer, nowMs);
       piano_awdl_memcpy(bulkUcPeer, peer, 6u);
       bulkUcCount = s.frames;
       bulkUcLastMs = nowMs;
@@ -3715,7 +3720,61 @@ struct AwdlHwRuntime {
     return (rc == 0) ? uint32_t(flen) : 0u;
   }
 
-  PIANO_AWDL_ENG_NOINLINE bool enqueueTxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs)
+  // Lock-free wake hints read by waitForTx() / main loop while piano_wifi_net_awdl_tx_mbuf() updates txCount.
+  bool hasPendingTxAtomic() const { return __atomic_load_n(&txCount, __ATOMIC_ACQUIRE) > 0u; }
+  bool hasPendingRxAtomic() const { return __atomic_load_n(&rxCount, __ATOMIC_ACQUIRE) > 0u; }
+  bool onlyHeldAckAtomic() const { return __atomic_load_n(&hwdpOnlyHeldAck, __ATOMIC_ACQUIRE); }
+  bool hwdpActiveAtomic() const
+  {
+    return __atomic_load_n(reinterpret_cast<const uint8_t *>(&hwdp.state), __ATOMIC_ACQUIRE) ==
+           uint8_t(HwdpState::kActive);
+  }
+  bool hwdpNotIdleAtomic() const
+  {
+    return __atomic_load_n(reinterpret_cast<const uint8_t *>(&hwdp.state), __ATOMIC_ACQUIRE) !=
+           uint8_t(HwdpState::kIdle);
+  }
+
+  // Zero-scratch bulk TX commit: caller already copied len (>100 B, cannot be a pure TCP ACK) directly into
+  // txRing[txTail].frame while holding gAwdlLock.
+  PIANO_AWDL_ENG_NOINLINE bool commitDirectBulkTx(uint32_t len, uint64_t nowMs, uint64_t nowUs = 0u)
+  {
+    if (len <= 100u || len > kAwdlEthMax || txCount >= kAwdlTxRingSlots) return false;
+    AwdlEthSlot &s = txRing[txTail];
+    const uint8_t *eth = s.frame;
+    noteBulkUc(eth, len, nowMs);
+    if (protoInited) (void)nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
+    armDiscoveryBoost(nowMs);
+    if (AwdlCoexPolicy::isActiveIpv6UnicastSession(eth, len, selfMac, false)) {
+      activePeerBoostUntilMs = nowMs + kActivePeerBoostMs;
+    }
+    if (AwdlCoexPolicy::isXferTriggerEth(eth, len)) {
+      if (hwdpActive || dpMode == kHwdpModeCoex) {
+        hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
+        ++coexHolds;
+      }
+    }
+    if (heldPureAckCount > 0u && txCount > 0u) {
+      for (uint32_t i = 0u; i < txCount; ++i) {
+        txRing[(txHead + i) % kAwdlTxRingSlots].isPureAck = 0u;
+      }
+      heldPureAckCount = 0u;
+      __atomic_store_n(&hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
+    }
+    s.len = uint16_t(len);
+    s.ackCoalesced = 0u;
+    s.isPureAck = 0u;
+    const bool mgmtRoute = ((eth[0] & 0x01u) != 0u) || !hwdp.isPeerReady(eth);
+    s.isMgmtRoute = mgmtRoute ? 1u : 0u;
+    if (mgmtRoute) ++txMgmtRouteCount;
+    s.queuedMs = nowMs;
+    s.queuedUs = nowUs ? nowUs : (nowMs * 1000ULL);
+    txTail = (txTail + 1u) % kAwdlTxRingSlots;
+    __atomic_store_n(&txCount, txCount + 1u, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  PIANO_AWDL_ENG_NOINLINE bool enqueueTxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs, uint64_t nowUs = 0u)
   {
     if (!eth || len < 14u || len > kAwdlEthMax) return false;
     noteBulkUc(eth, len, nowMs);
@@ -3737,7 +3796,7 @@ struct AwdlHwRuntime {
       }
     }
     // On active HWDP, coalesce strictly-advancing pure cumulative TCP ACKs in-place (preserving the
-    // initial queuedMs so the 1..2 ms hold-off deadline cannot starve) to eliminate half-duplex ACK
+    // initial queuedUs so the 250 us hold-off deadline cannot starve) to eliminate half-duplex ACK
     // queue bufferbloat (never merges DupACKs, SACKs, SYN/FIN/RST, or data frames).
     bool incomingPureAck = false;
     if (hwdp.isActive()) {
@@ -3745,7 +3804,7 @@ struct AwdlHwRuntime {
       incomingPureAck = extractPureTcpAck(eth, len, newAck);
       bool flushHeld = !incomingPureAck;
       if (incomingPureAck && heldPureAckCount > 0u && txCount > 0u) {
-        constexpr uint32_t ackCap = 16u;
+        constexpr uint32_t ackCap = 12u;
         for (uint32_t i = 0u; i < txCount; ++i) {
           const uint32_t idx = (txHead + i) % kAwdlTxRingSlots;
           AwdlEthSlot &existing = txRing[idx];
@@ -3755,7 +3814,7 @@ struct AwdlHwRuntime {
             if (int32_t(newAck.ack - oldAck.ack) > 0) {
               existing.len = uint16_t(len);
               if (existing.ackCoalesced < 255u) ++existing.ackCoalesced;
-              if (existing.ackCoalesced >= ackCap) hwdpOnlyHeldAck = false;
+              if (existing.ackCoalesced >= ackCap) __atomic_store_n(&hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
               piano_awdl_memcpy(existing.frame, eth, len);
               ++txAckCoalesced;
               return true;
@@ -3772,7 +3831,7 @@ struct AwdlHwRuntime {
           txRing[(txHead + i) % kAwdlTxRingSlots].isPureAck = 0u;
         }
         heldPureAckCount = 0u;
-        hwdpOnlyHeldAck = false;
+        __atomic_store_n(&hwdpOnlyHeldAck, false, __ATOMIC_RELEASE);
       }
     } else {
       AwdlUcTcpKey newKey;
@@ -3784,6 +3843,7 @@ struct AwdlHwRuntime {
           if (extractUcTcpKey(existing.frame, existing.len, oldKey) && ucTcpKeysEqual(newKey, oldKey)) {
             existing.len = uint16_t(len);
             existing.queuedMs = nowMs;
+            existing.queuedUs = nowUs ? nowUs : (nowMs * 1000ULL);
             piano_awdl_memcpy(existing.frame, eth, len);
             ++txTcpDedupDrops;
             return true;
@@ -3801,9 +3861,10 @@ struct AwdlHwRuntime {
     s.isMgmtRoute = mgmtRoute ? 1u : 0u;
     if (mgmtRoute) ++txMgmtRouteCount;
     s.queuedMs = nowMs;
+    s.queuedUs = nowUs ? nowUs : (nowMs * 1000ULL);
     piano_awdl_memcpy(s.frame, eth, len);
     txTail = (txTail + 1u) % kAwdlTxRingSlots;
-    ++txCount;
+    __atomic_store_n(&txCount, txCount + 1u, __ATOMIC_RELEASE);
     return true;
   }
 
@@ -3837,7 +3898,7 @@ struct AwdlHwRuntime {
       }
       txTail = (txTail + kAwdlTxRingSlots - 1u) % kAwdlTxRingSlots;
     }
-    --txCount;
+    __atomic_store_n(&txCount, txCount - 1u, __ATOMIC_RELEASE);
   }
 
   bool isTxSlotReadyOnFreq(const AwdlEthSlot &slot, uint32_t targetFreq, uint64_t nowUs) const
@@ -3958,7 +4019,7 @@ struct AwdlHwRuntime {
     s.queuedMs = nowMs;
     piano_awdl_memcpy(s.frame, eth, len);
     rxTail = (rxTail + 1u) % kAwdlRxRingSlots;
-    ++rxCount;
+    __atomic_store_n(&rxCount, rxCount + 1u, __ATOMIC_RELEASE);
     return true;
   }
 

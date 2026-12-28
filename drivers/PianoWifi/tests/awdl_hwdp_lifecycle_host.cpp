@@ -917,6 +917,108 @@ static void testAddbaDeferredUntilHwdpActiveAndPeerScoped()
   CHECK(rt->ba.baRxOkCount() == 1u && awdlPool.takes == 1u && en0Pool.takes == 0u);
 }
 
+static void testForceIdleOnChipRestartAndBulkClear()
+{
+  auto rt = std::make_unique<AwdlHwRuntime>();
+  rt->resetAll(kSelfMac);
+  std::memcpy(rt->selfMac, kSelfMac, 6u);
+  std::memcpy(rt->hwdp.selfMac, kSelfMac, 6u);
+  rt->macValid = true;
+  rt->hwdp.enabled = true;
+  rt->hwdp.reqBwMhz = 80u;
+  registerLiveAwdlPeer(*rt, kPeerMac, 70000u);
+
+  uint64_t now = 70050u;
+  std::vector<HwdpOp> ops;
+  driveBringup(rt->hwdp, 5745u, now, ops);
+  CHECK(rt->hwdp.isActive());
+  for (uint32_t i = 0u; i < kAwdlBulkMinFrames; ++i) {
+    rt->noteBulkUc(kPeerMac, 1484u, now + i);
+  }
+  uint8_t picked[6] = {};
+  CHECK(rt->hasBulkPeer(now + 10u, picked) && std::memcmp(picked, kPeerMac, 6u) == 0);
+
+  // Simulate chip power-down / ladderReset() while HWDP is active: forceIdle() + clearBulkPeers()
+  // must reset ALL firmware flags and allow an immediate fresh bringup without waiting for cooldown.
+  rt->hwdp.forceIdle();
+  rt->clearBulkPeers();
+  CHECK(rt->hwdp.isIdle());
+  CHECK(!rt->hwdp.vdevCreated && !rt->hwdp.vdevStarted && !rt->hwdp.vdevUp);
+  CHECK(!rt->hwdp.anchorCreated && !rt->hwdp.peerCreated && !rt->hwdp.peerAssociated);
+  CHECK(!rt->hasBulkPeer(now + 20u, picked));
+
+  // Immediate fresh bringup after chip restart must succeed (lastTeardownMs cleared by forceIdle()).
+  ops.clear();
+  uint64_t t2 = now + 30u;
+  driveBringup(rt->hwdp, 5745u, t2, ops);
+  CHECK(rt->hwdp.isActive());
+
+  // Also test forceIdle() mid-teardown.
+  rt->hwdp.beginTeardown(false, t2 + 10u, false);
+  CHECK(rt->hwdp.isTearingDown());
+  rt->hwdp.forceIdle();
+  CHECK(rt->hwdp.isIdle() && !rt->hwdp.isTearingDown() && !rt->hwdp.delbaWaitPending);
+}
+
+static void testMicrosecondPureAckCoalescingAndDirectBulkTx()
+{
+  auto rt = std::make_unique<AwdlHwRuntime>();
+  rt->resetAll(kSelfMac);
+  std::memcpy(rt->selfMac, kSelfMac, 6u);
+  std::memcpy(rt->hwdp.selfMac, kSelfMac, 6u);
+  rt->macValid = true;
+  rt->hwdp.enabled = true;
+  rt->hwdp.reqBwMhz = 80u;
+  uint64_t tBring = 80000u;
+  std::vector<HwdpOp> ops;
+  driveBringup(rt->hwdp, 5745u, tBring, ops);
+  CHECK(rt->hwdp.isActive());
+
+  auto makePureAck = [&](uint8_t out[74], uint32_t ackNum) {
+    std::memset(out, 0, 74u);
+    std::memcpy(out + 0u, kPeerMac, 6u);
+    std::memcpy(out + 6u, kSelfMac, 6u);
+    out[12] = 0x86u; out[13] = 0xddu;
+    uint8_t *ip6 = out + 14u;
+    ip6[0] = 0x60u;
+    ip6[4] = 0x00u; ip6[5] = 20u;  // TCP header only
+    ip6[6] = 6u;                   // TCP
+    ip6[8] = 0xfeu; ip6[9] = 0x80u; ip6[23] = 1u;
+    ip6[24] = 0xfeu; ip6[25] = 0x80u; ip6[39] = 2u;
+    uint8_t *tcp = ip6 + 40u;
+    tcp[0] = 0x22u; tcp[1] = 0x42u;
+    tcp[2] = 0x44u; tcp[3] = 0x01u;
+    tcp[8] = uint8_t(ackNum >> 24u); tcp[9] = uint8_t(ackNum >> 16u);
+    tcp[10] = uint8_t(ackNum >> 8u); tcp[11] = uint8_t(ackNum);
+    tcp[12] = 0x50u;  // 20B TCP hdr
+    tcp[13] = 0x10u;  // ACK only
+  };
+
+  uint8_t ack1[74], ack2[74], ack3[74];
+  makePureAck(ack1, 1000u);
+  makePureAck(ack2, 2400u);
+  makePureAck(ack3, 3800u);
+  const uint64_t t0Us = 80100000ULL;
+  CHECK(rt->enqueueTxEth(ack1, sizeof(ack1), t0Us / 1000ULL, t0Us));
+  CHECK(rt->txCount == 1u && rt->heldPureAckCount == 1u && rt->txRing[rt->txHead].queuedUs == t0Us);
+  CHECK(rt->enqueueTxEth(ack2, sizeof(ack2), t0Us / 1000ULL, t0Us + 60u));
+  CHECK(rt->enqueueTxEth(ack3, sizeof(ack3), t0Us / 1000ULL, t0Us + 120u));
+  // Coalesced in-place preserving original queuedUs so 250 us deadline cannot starve.
+  CHECK(rt->txCount == 1u && rt->heldPureAckCount == 1u && rt->txAckCoalesced == 2u);
+  CHECK(rt->txRing[rt->txHead].queuedUs == t0Us && rt->txRing[rt->txHead].ackCoalesced == 2u);
+
+  // Direct zero-scratch bulk TX (>100 B) must flush held pure ACK immediately and commit directly.
+  AwdlEthSlot &directSlot = rt->txRing[rt->txTail];
+  std::memset(directSlot.frame, 0x5au, 1484u);
+  std::memcpy(directSlot.frame + 0u, kPeerMac, 6u);
+  std::memcpy(directSlot.frame + 6u, kSelfMac, 6u);
+  directSlot.frame[12] = 0x86u; directSlot.frame[13] = 0xddu;
+  CHECK(rt->commitDirectBulkTx(1484u, t0Us / 1000ULL, t0Us + 150u));
+  CHECK(rt->txCount == 2u && rt->heldPureAckCount == 0u && !rt->onlyHeldAckAtomic());
+  CHECK(rt->hasPendingTxAtomic());
+  CHECK(rt->txRing[rt->txHead].isPureAck == 0u);  // released immediately ahead of bulk frame
+}
+
 int main()
 {
   testBringupAndStrictTeardownOrder();
@@ -930,6 +1032,8 @@ int main()
   testDedicatedAwdlReoPoolIsolation500Cycles();
   testPrecisePeerUnmap2AndEn0Persistence();
   testAddbaDeferredUntilHwdpActiveAndPeerScoped();
+  testForceIdleOnChipRestartAndBulkClear();
+  testMicrosecondPureAckCoalescingAndDirectBulkTx();
   if (gFailures) {
     std::printf("awdl_hwdp_lifecycle_host: %d FAILURES (%d checks)\n", gFailures, gChecks);
     return 1;

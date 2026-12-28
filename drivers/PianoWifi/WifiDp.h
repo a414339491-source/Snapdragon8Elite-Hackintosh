@@ -38,7 +38,7 @@ constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = kWmiCfgNumMsduDesc, k
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
 // Expanded from 64 to 256 so HE160 en0 bursts and AWDL HWDP BA64 bursts drain without stalling at the 2ms/250us poll boundary.
-constexpr uint32_t kDpRxBudget = 256;
+constexpr uint32_t kDpRxBudget = 512;
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
 constexpr uint32_t kDpLinkDescBytes = 128;
 // An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
@@ -645,6 +645,54 @@ inline bool dpSendAwdlRawDeferred(Dp &dp, const ChipIo &io, const uint8_t *dot11
   DpTxBuf &b = dp.tx[buffer];
   dp.freeTx = b.nextFree;
   __builtin_memcpy(b.va, dot11Frame, length);
+  b.length = length;
+  b.busy = true;
+  b.isAwdl = true;
+  b.retries = retries;
+  ++dp.awdlInFlight;
+  uint8_t *e = r.va + r.ours * r.words * 4;
+  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+  put32(e + 8, (dp.awdlBank & 0x3fu) << kDpTclBankShift);
+  put32(e + 12, (dp.awdlTclMetadata & 0xffffu) << kDpTclCmdNumShift);
+  put32(e + 16, length & 0xffffu);
+  put32(e + 20, kDpTclTidOverwrite | (tid & 0xfu) << kDpTclTidShift | (dp.awdlVdevId & 0xffu) << kDpTclVdevShift);
+  put32(e + 24, dp.awdlSearchIndex | (dp.awdlCacheSet << kDpTclCacheSetShift));
+  put32(e + 28, 0u);
+  r.ours = (r.ours + 1) % r.entries;
+  ++dp.st.awdlTxFrames;
+  dp.st.awdlTxBytes += length;
+  return true;
+}
+
+// Zero-copy direct AWDL TX: acquire DMA buffer first and let caller encapsulate 802.11 header + payload directly into b.va.
+template <class EncapFn>
+inline bool dpSendAwdlRawDirect(Dp &dp, const ChipIo &io, uint32_t tid, uint8_t retries, EncapFn &&encap)
+{
+  using namespace dpdetail;
+  if (!dp.awdlTxReady) {
+    ++dp.st.txNotReady;
+    return false;
+  }
+  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
+  const uint32_t buffer = dp.freeTx;
+  if (buffer == kDpTxBuffers) {
+    ++dp.st.txNoBuffer;
+    return false;
+  }
+  CeRing &r = dp.tcl;
+  const uint32_t theirs = slotOf(r, load(r.theirs));
+  if ((r.ours + 1) % r.entries == theirs) {
+    ++dp.st.txRingFull;
+    return false;
+  }
+  DpTxBuf &b = dp.tx[buffer];
+  const uint32_t length = encap(b.va, kDpTxBufferBytes);
+  if (length < 30u || length > kDpTxBufferBytes) {
+    ++dp.st.txTooLong;
+    return false;
+  }
+  dp.freeTx = b.nextFree;
   b.length = length;
   b.busy = true;
   b.isAwdl = true;

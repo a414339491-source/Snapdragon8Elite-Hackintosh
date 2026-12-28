@@ -198,6 +198,17 @@ static void testTclBank1AndCrossPollAmsdu()
   CHECK(((info3 >> kDpTclVdevShift) & 0xffu) == kAwdlHwdpVdevId);
   CHECK(info4 == 0u);
 
+  // Verify zero-copy dpSendAwdlRawDirect writes identical 802.11 bytes directly into the DMA buffer
+  const bool directOk = dpSendAwdlRawDirect(dp, io, 0u, 0u, [&](uint8_t *dst, uint32_t cap) -> uint32_t {
+    return encapEthToDot11Data(eth.data(), uint32_t(eth.size()), kSelfMac, 7u, dst, cap, false);
+  });
+  CHECK(directOk);
+  CHECK(dp.st.awdlTxFrames == 5u && dpInFlightTxCount(dp) == 5u);
+  CHECK(std::memcmp(dp.tx[4].va, dot11, dlen) == 0);
+  // Zero-length encap must fail cleanly without leaking the TX buffer or advancing TCL ring
+  const bool badDirect = dpSendAwdlRawDirect(dp, io, 0u, 0u, [](uint8_t *, uint32_t) -> uint32_t { return 0u; });
+  CHECK(!badDirect && dp.st.awdlTxFrames == 5u && dpInFlightTxCount(dp) == 5u);
+
   // ---- REO2SW1 cross-dpPoll A-MSDU persistence + en0 Ethernet A-MSDU isolation ----
   // Build 4 distinct IEEE 802.11 RAW A-MSDU subframes: [14B A-MSDU subframe hdr (DA,SA,be16 len)] + [LLC/SNAP + Apple AWDL + IPv6].
   // Subframe 0 is preceded by the 26B QoS Data header (FC=0x0088, QoS A-MSDU Present=0x80).
