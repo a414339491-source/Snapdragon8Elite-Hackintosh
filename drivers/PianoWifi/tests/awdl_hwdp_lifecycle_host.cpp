@@ -11,8 +11,11 @@
 //        PEER_DELETE(anchor) -> WaitAnchorDel -> VDEV_STOP -> WaitStopped -> VDEV_DELETE -> WaitVdevDel -> Idle
 //   5. Symmetric staPsSuspendCount == staPsRestoreCount across 5 S2Idle / peer-loss cycles
 #include "WifiAwdlEngine.h"
+#include "WifiBa.h"
+#include "WifiSta.h"
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 using namespace pianowifi;
@@ -250,6 +253,7 @@ static void testFiveSleepWakeCyclesAndCh44()
     CHECK(!eng.staPsSuspended);
     CHECK(eng.staPsSuspendCount == cycle + 1u);
     CHECK(eng.staPsRestoreCount == cycle + 1u);
+    nowMs += kAwdlHwdpBringupCooldownMs;
   }
 }
 
@@ -530,6 +534,389 @@ static void testAddbaTeardownBarriersAndUnmapRecovery()
   }
 }
 
+static void buildTcp6Eth(uint8_t *buf, uint32_t len, const uint8_t dst[6], const uint8_t src[6],
+                         uint16_t sport, uint16_t dport, uint8_t tcpFlags)
+{
+  std::memset(buf, 0, len);
+  std::memcpy(buf + 0u, dst, 6u);
+  std::memcpy(buf + 6u, src, 6u);
+  buf[12] = 0x86u;
+  buf[13] = 0xddu;
+  buf[14] = 0x60u;
+  const uint16_t plen = uint16_t(len - 54u);
+  buf[18] = uint8_t(plen >> 8u);
+  buf[19] = uint8_t(plen & 0xffu);
+  buf[20] = 6u;  // TCP
+  buf[21] = 64u;
+  uint8_t *tcp = buf + 54u;
+  tcp[0] = uint8_t(sport >> 8u);
+  tcp[1] = uint8_t(sport & 0xffu);
+  tcp[2] = uint8_t(dport >> 8u);
+  tcp[3] = uint8_t(dport & 0xffu);
+  tcp[12] = 0x50u;
+  tcp[13] = tcpFlags;
+}
+
+static void registerLiveAwdlPeer(AwdlHwRuntime &rt, const uint8_t peerMac[6], uint64_t nowMs)
+{
+  rt.configuredEnabled = true;
+  rt.operMode = kModeUserBridge;
+  rt.configureProto(true, kModeUserBridge, nowMs);
+  struct nw_awdl_proto peerProto = {};
+  nw_awdl_proto_init(&peerProto, peerMac, nowMs);
+  nw_awdl_proto_set_enabled(&peerProto, true, kModeUserBridge, nowMs);
+  uint8_t psf[512] = {};
+  size_t psfLen = 0u;
+  CHECK(nw_awdl_proto_build_psf(&peerProto, nowMs * 1000ULL, psf, sizeof(psf), &psfLen) == 0 && psfLen > 24u);
+  piano_awdl_action_meta meta = {};
+  uint32_t bodyLen = 0u;
+  CHECK(rt.ingestActionFrame(psf, uint32_t(psfLen), 5745u, -45, nowMs, false, meta, nullptr, 0u, bodyLen));
+  CHECK(nw_awdl_proto_find_peer(&rt.proto, peerMac) != nullptr);
+}
+
+static void testRapportdTwoPeerSynStormZeroBringups()
+{
+  auto rt = std::make_unique<AwdlHwRuntime>();
+  rt->resetAll(kSelfMac);
+  std::memcpy(rt->selfMac, kSelfMac, 6u);
+  std::memcpy(rt->hwdp.selfMac, kSelfMac, 6u);
+  rt->macValid = true;
+  rt->hwdp.enabled = true;
+  rt->hwdp.reqBwMhz = 80u;
+
+  const uint8_t kPeerA[6] = {0x9eu, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u};
+  const uint8_t kPeerB[6] = {0xaeu, 0x66u, 0x77u, 0x88u, 0x99u, 0xaau};
+  registerLiveAwdlPeer(*rt, kPeerA, 9000u);
+  registerLiveAwdlPeer(*rt, kPeerB, 9010u);
+  uint8_t syn[86] = {};
+  uint8_t tlsSmall[620] = {};
+  uint8_t picked[6] = {};
+
+  // Simulate 5 minutes of alternating rapportd/sharingd TCP SYN probes across 2 nearby Apple devices
+  // plus occasional small TLS ClientHello frames (< 6 frames / < 8 KiB per window).
+  uint64_t nowMs = 10000u;
+  for (uint32_t i = 0u; i < 300u; ++i) {
+    const uint8_t *peer = (i & 1u) ? kPeerB : kPeerA;
+    buildTcp6Eth(syn, sizeof(syn), peer, kSelfMac, uint16_t(50000u + (i & 0xffu)), 51234u, 0x02u);
+    CHECK(!AwdlCoexPolicy::isXferTriggerEth(syn, sizeof(syn)));
+    CHECK(rt->enqueueTxEth(syn, sizeof(syn), nowMs));
+    buildTcp6Eth(syn, sizeof(syn), kSelfMac, peer, 51234u, uint16_t(50000u + (i & 0xffu)), 0x12u);
+    CHECK(rt->enqueueRxEth(syn, sizeof(syn), nowMs + 5u));
+    if ((i % 20u) == 0u) {
+      buildTcp6Eth(tlsSmall, sizeof(tlsSmall), peer, kSelfMac, 50123u, 8770u, 0x18u);
+      CHECK(rt->enqueueTxEth(tlsSmall, sizeof(tlsSmall), nowMs + 10u));
+    }
+    CHECK(!rt->hasBulkPeer(nowMs + 15u, picked));
+    CHECK(!rt->hasXferPeer(nowMs + 15u, picked));
+
+    AwdlHwdpEngine::StepContext ctx;
+    ctx.wantActive = rt->hasBulkPeer(nowMs + 15u, picked);
+    ctx.peerMac = ctx.wantActive ? picked : nullptr;
+    ctx.targetFreqMhz = 5745u;
+    ctx.nowMs = nowMs + 15u;
+    CHECK(rt->hwdp.step(ctx) == HwdpOp::kNone);
+    nowMs += 1000u;
+  }
+  CHECK(rt->hwdp.isIdle());
+  CHECK(rt->hwdp.bringups == 0u && rt->hwdp.teardowns == 0u);
+}
+
+static void testStickyActivePeerAndBringupCooldown()
+{
+  auto rt = std::make_unique<AwdlHwRuntime>();
+  rt->resetAll(kSelfMac);
+  std::memcpy(rt->selfMac, kSelfMac, 6u);
+  std::memcpy(rt->hwdp.selfMac, kSelfMac, 6u);
+  rt->macValid = true;
+  rt->hwdp.enabled = true;
+  rt->hwdp.reqBwMhz = 80u;
+
+  const uint8_t kPeerA[6] = {0x9eu, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u};
+  const uint8_t kPeerB[6] = {0xaeu, 0x66u, 0x77u, 0x88u, 0x99u, 0xaau};
+  uint8_t bulk[1450] = {};
+  uint8_t syn[86] = {};
+  uint8_t picked[6] = {};
+  uint64_t nowMs = 50000u;
+  registerLiveAwdlPeer(*rt, kPeerA, nowMs - 100u);
+  registerLiveAwdlPeer(*rt, kPeerB, nowMs - 90u);
+
+  // 5 bulk frames are still below threshold (6 frames); 6th qualifies Peer A immediately.
+  buildTcp6Eth(bulk, sizeof(bulk), kPeerA, kSelfMac, 55000u, 8770u, 0x18u);
+  for (uint32_t i = 0u; i < kAwdlBulkMinFrames - 1u; ++i) {
+    CHECK(rt->enqueueTxEth(bulk, sizeof(bulk), nowMs + i * 5u));
+    CHECK(!rt->hasBulkPeer(nowMs + i * 5u, picked));
+  }
+  CHECK(rt->enqueueTxEth(bulk, sizeof(bulk), nowMs + 30u));
+  CHECK(rt->hasBulkPeer(nowMs + 30u, picked) && std::memcmp(picked, kPeerA, 6u) == 0);
+
+  // Bring HWDP active on Peer A.
+  nowMs += 40u;
+  {
+    uint8_t wmiBuf[2048];
+    for (int iter = 0; iter < 80 && !rt->hwdp.isActive(); ++iter) {
+      AwdlHwdpEngine::StepContext ctx;
+      ctx.wantActive = true;
+      ctx.peerMapped = (rt->hwdp.state == HwdpState::kWaitAnchorMap || rt->hwdp.state == HwdpState::kWaitPeerMap);
+      ctx.peerMac = kPeerA;
+      ctx.targetFreqMhz = 5745u;
+      ctx.nowMs = nowMs;
+      const HwdpOp op = rt->hwdp.step(ctx);
+      if (op != HwdpOp::kNone) {
+        WmiWriter w;
+        CHECK(rt->hwdp.buildWmi(op, w, wmiBuf, sizeof(wmiBuf), kWmiPdevIdSoc, 2u, 0x20000000ull) > 0u);
+        rt->hwdp.onOpDone(op, true, nowMs);
+      } else if (rt->hwdp.state == HwdpState::kWaitStartResp) {
+        CHECK(rt->hwdp.onVdevStartResp(kAwdlHwdpVdevId, kWmiVdevStartOk, nowMs));
+      } else if (rt->hwdp.state == HwdpState::kWaitAnchorAssocConf || rt->hwdp.state == HwdpState::kWaitPeerAssocConf) {
+        CHECK(rt->hwdp.onPeerAssocConf(kAwdlHwdpVdevId, nowMs));
+      }
+      nowMs += 10u;
+    }
+  }
+  CHECK(rt->hwdp.isActive() && std::memcmp(rt->hwdp.peerMac, kPeerA, 6u) == 0);
+
+  // While Peer A stays active, Peer B sends SYNs AND bulk frames -> Peer A MUST remain sticky (0 teardowns!).
+  buildTcp6Eth(syn, sizeof(syn), kSelfMac, kPeerB, 52000u, 52001u, 0x02u);
+  buildTcp6Eth(bulk, sizeof(bulk), kSelfMac, kPeerB, 55001u, 8770u, 0x18u);
+  for (uint32_t i = 0u; i < 10u; ++i) {
+    CHECK(rt->enqueueRxEth(syn, sizeof(syn), nowMs + i * 20u));
+    CHECK(rt->enqueueRxEth(bulk, sizeof(bulk), nowMs + i * 20u + 5u));
+    CHECK(rt->hasBulkPeer(nowMs + i * 20u + 10u, picked));
+    CHECK(std::memcmp(picked, kPeerA, 6u) == 0);
+    AwdlHwdpEngine::StepContext ctx;
+    ctx.wantActive = true;
+    ctx.peerMac = picked;
+    ctx.targetFreqMhz = 5745u;
+    ctx.nowMs = nowMs + i * 20u + 10u;
+    CHECK(rt->hwdp.step(ctx) == HwdpOp::kNone && rt->hwdp.isActive());
+  }
+  CHECK(rt->hwdp.teardowns == 0u);
+
+  // Once Peer A goes idle > kAwdlHwdpPeerStickyMs while Peer B is actively bulk-transferring,
+  // HWDP tears down cleanly and enforces kAwdlHwdpBringupCooldownMs before bringing up Peer B.
+  nowMs += kAwdlHwdpPeerStickyMs + 500u;
+  for (uint32_t i = 0u; i < kAwdlBulkMinFrames; ++i) {
+    CHECK(rt->enqueueRxEth(bulk, sizeof(bulk), nowMs + i * 10u));
+  }
+  nowMs += 70u;
+  CHECK(rt->hasBulkPeer(nowMs, picked) && std::memcmp(picked, kPeerB, 6u) == 0);
+  {
+    AwdlHwdpEngine::StepContext ctx;
+    ctx.wantActive = true;
+    ctx.peerMac = picked;
+    ctx.targetFreqMhz = 5745u;
+    ctx.nowMs = nowMs;
+    (void)rt->hwdp.step(ctx);
+    CHECK(rt->hwdp.isTearingDown());
+  }
+  std::vector<HwdpOp> downOps;
+  driveTeardown(rt->hwdp, nowMs, false, downOps);
+  CHECK(rt->hwdp.isIdle() && rt->hwdp.teardowns == 1u);
+
+  // Immediately after non-chswitch teardown, cooldown MUST block instant re-bringup.
+  {
+    AwdlHwdpEngine::StepContext ctx;
+    ctx.wantActive = true;
+    ctx.peerMac = kPeerB;
+    ctx.targetFreqMhz = 5745u;
+    ctx.nowMs = nowMs + 500u;
+    CHECK(rt->hwdp.step(ctx) == HwdpOp::kNone && rt->hwdp.isIdle());
+    // After cooldown expires, bringup is allowed cleanly.
+    ctx.nowMs = nowMs + kAwdlHwdpBringupCooldownMs + 10u;
+    CHECK(rt->hwdp.step(ctx) == HwdpOp::kSendVdevCreate && rt->hwdp.bringups == 2u);
+  }
+}
+
+static void testDedicatedAwdlReoPoolIsolation500Cycles()
+{
+  std::vector<uint8_t> en0Mem(kReoPoolBytes, 0u);
+  std::vector<uint8_t> awdlMem(kAwdlReoPoolBytes, 0u);
+  ReoPool en0Pool, awdlPool;
+  reoPoolInit(en0Pool, en0Mem.data(), 0x10000000ull, kReoPoolBytes);
+  reoPoolInit(awdlPool, awdlMem.data(), 0x20000000ull, kAwdlReoPoolBytes);
+
+  uint8_t *staVa = nullptr;
+  uint64_t staBus = 0u;
+  bool wrapped = false;
+  CHECK(reoPoolTake(en0Pool, stadetail::kStaReoqBytes, &staVa, &staBus, &wrapped));
+  CHECK(!wrapped && staVa == en0Mem.data() && en0Pool.takes == 1u);
+  std::memset(staVa, 0xa5, stadetail::kStaReoqBytes);  // live en0 REO sentinel
+
+  // 500 consecutive HWDP bringups + ADDBA allocations exclusively from awdlPool.
+  for (uint32_t c = 0u; c < 500u; ++c) {
+    uint8_t *hVa = nullptr, *baVa = nullptr;
+    uint64_t hBus = 0u, baBus = 0u;
+    CHECK(reoPoolTake(awdlPool, stadetail::kStaReoqBytes, &hVa, &hBus, &wrapped));
+    CHECK(hVa >= awdlMem.data() && hVa + stadetail::kStaReoqBytes <= awdlMem.data() + awdlMem.size());
+    CHECK(reoPoolTake(awdlPool, kReoQueueQosBytes, &baVa, &baBus, &wrapped));
+    CHECK(baVa >= awdlMem.data() && baVa + kReoQueueQosBytes <= awdlMem.data() + awdlMem.size());
+  }
+  CHECK(awdlPool.takes == 1000u && awdlPool.wraps >= 15u);
+  CHECK(en0Pool.takes == 1u && en0Pool.wraps == 0u);
+  for (uint32_t i = 0u; i < stadetail::kStaReoqBytes; ++i) {
+    CHECK(staVa[i] == 0xa5u);
+  }
+}
+
+static void testPrecisePeerUnmap2AndEn0Persistence()
+{
+  HttRx rx;
+  renew(rx);
+  const uint8_t kApMac[6] = {0x10u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u};
+
+  // Map en0 AP on vdev 0, peerId=1
+  uint8_t mapMsg[16] = {};
+  httdetail::put32(mapMsg + 0u, kHttT2hPeerMap3 | (0u << 8u) | (1u << 16u));
+  for (unsigned i = 0; i < 4; ++i) mapMsg[4u + i] = kApMac[i];
+  mapMsg[8] = kApMac[4];
+  mapMsg[9] = kApMac[5];
+  httdetail::put32(mapMsg + 12u, 0x0011u | (0x1234u << 16u));
+  httReceive(rx, mapMsg, sizeof(mapMsg));
+  CHECK(httPeerMapOf(rx, 0u, kApMac) != nullptr && httPeerIdMapped(rx, 1u));
+
+  // Churn 12 AWDL peer map/unmap pairs (far exceeding kHttPeerMapsKept=8): en0 AP must NEVER be evicted!
+  for (uint32_t i = 0u; i < 12u; ++i) {
+    const uint32_t pid = 20u + i;
+    uint8_t tmpMac[6] = {0x02u, 0xaau, 0xbbu, 0xccu, 0xddu, uint8_t(i)};
+    httdetail::put32(mapMsg + 0u, kHttT2hPeerMap2 | (kAwdlHwdpVdevId << 8u) | (pid << 16u));
+    for (unsigned k = 0; k < 4; ++k) mapMsg[4u + k] = tmpMac[k];
+    mapMsg[8] = tmpMac[4];
+    mapMsg[9] = tmpMac[5];
+    httReceive(rx, mapMsg, sizeof(mapMsg));
+    CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, tmpMac) != nullptr && httPeerIdMapped(rx, pid));
+
+    // Unmap via 4-byte PEER_UNMAP2 with vdevId=0 (ath12k minimal wire format).
+    uint8_t shortUnmap[4] = {};
+    httdetail::put32(shortUnmap, kHttT2hPeerUnmap2 | (0u << 8u) | (pid << 16u));
+    httReceive(rx, shortUnmap, sizeof(shortUnmap));
+    CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, tmpMac) == nullptr && !httPeerIdMapped(rx, pid));
+  }
+  CHECK(httPeerMapOf(rx, 0u, kApMac) != nullptr && httPeerMapOf(rx, 0u, kApMac)->peerId == 1u);
+
+  // Map HWDP anchor (peerId=12) + data peer (peerId=14), then send 12-byte PEER_UNMAP2 with non-zero INFO1 garbage.
+  httdetail::put32(mapMsg + 0u, kHttT2hPeerMap2 | (kAwdlHwdpVdevId << 8u) | (12u << 16u));
+  for (unsigned i = 0; i < 4; ++i) mapMsg[4u + i] = kPianoAwdlBssid[i];
+  mapMsg[8] = kPianoAwdlBssid[4];
+  mapMsg[9] = kPianoAwdlBssid[5];
+  httReceive(rx, mapMsg, sizeof(mapMsg));
+
+  httdetail::put32(mapMsg + 0u, kHttT2hPeerMap2 | (kAwdlHwdpVdevId << 8u) | (14u << 16u));
+  for (unsigned i = 0; i < 4; ++i) mapMsg[4u + i] = kPeerMac[i];
+  mapMsg[8] = kPeerMac[4];
+  mapMsg[9] = kPeerMac[5];
+  httReceive(rx, mapMsg, sizeof(mapMsg));
+  CHECK(httPeerIdMapped(rx, 12u) && httPeerIdMapped(rx, 14u));
+
+  // Unrelated peerId=99 unmap must NOT unmap peerId=14 or 12 or en0 (peerId=1).
+  uint8_t garbageUnmap[12] = {};
+  httdetail::put32(garbageUnmap + 0u, kHttT2hPeerUnmap2 | (0u << 8u) | (99u << 16u));
+  httdetail::put32(garbageUnmap + 4u, 0xdeadbeefu);
+  httdetail::put32(garbageUnmap + 8u, 0xcafebabeu);
+  httReceive(rx, garbageUnmap, sizeof(garbageUnmap));
+  CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, kPeerMac) != nullptr && httPeerIdMapped(rx, 14u));
+  CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, kPianoAwdlBssid) != nullptr && httPeerIdMapped(rx, 12u));
+  CHECK(httPeerMapOf(rx, 0u, kApMac) != nullptr && httPeerIdMapped(rx, 1u));
+
+  // Exact peerId=14 unmap with non-zero INFO1 must remove ONLY peerId=14.
+  httdetail::put32(garbageUnmap + 0u, kHttT2hPeerUnmap2 | (0u << 8u) | (14u << 16u));
+  httReceive(rx, garbageUnmap, sizeof(garbageUnmap));
+  CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, kPeerMac) == nullptr && !httPeerIdMapped(rx, 14u));
+  CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, kPianoAwdlBssid) != nullptr && httPeerIdMapped(rx, 12u));
+  CHECK(httPeerMapOf(rx, 0u, kApMac) != nullptr && httPeerIdMapped(rx, 1u));
+
+  // Exact peerId=12 unmap via 4-byte PEER_UNMAP2 removes anchor while en0 persists.
+  uint8_t shortAnchorUnmap[4] = {};
+  httdetail::put32(shortAnchorUnmap, kHttT2hPeerUnmap2 | (0u << 8u) | (12u << 16u));
+  httReceive(rx, shortAnchorUnmap, sizeof(shortAnchorUnmap));
+  CHECK(httPeerMapOf(rx, kAwdlHwdpVdevId, kPianoAwdlBssid) == nullptr && !httPeerIdMapped(rx, 12u));
+  CHECK(httPeerMapOf(rx, 0u, kApMac) != nullptr && httPeerIdMapped(rx, 1u));
+}
+
+static void testAddbaDeferredUntilHwdpActiveAndPeerScoped()
+{
+  auto rt = std::make_unique<AwdlHwRuntime>();
+  rt->resetAll(kSelfMac);
+  std::memcpy(rt->selfMac, kSelfMac, 6u);
+  std::memcpy(rt->hwdp.selfMac, kSelfMac, 6u);
+  rt->macValid = true;
+  rt->hwdp.enabled = true;
+  rt->hwdp.reqBwMhz = 80u;
+  uint64_t now = 60000u;
+
+  std::vector<uint8_t> en0Mem(kReoPoolBytes, 0u);
+  std::vector<uint8_t> awdlMem(kAwdlReoPoolBytes, 0u);
+  ReoPool en0Pool = {};
+  ReoPool awdlPool = {};
+  reoPoolInit(en0Pool, en0Mem.data(), 0x70000000ULL, en0Mem.size());
+  reoPoolInit(awdlPool, awdlMem.data(), 0x71000000ULL, awdlMem.size());
+
+  uint8_t peerB[6] = {0x92, 0xbb, 0xcc, 0xdd, 0xee, 0x22};
+  auto buildReq = [&](const uint8_t sa[6], uint8_t tok, uint8_t out[kBaAddbaFrameBytes]) {
+    const uint32_t n = AwdlBaManager::buildAddbaAction(out, kSelfMac, sa, kPianoAwdlBssid,
+                                                       kBaActReq, tok, 0u, 0u, 64u, 0x0123u, 1u);
+    CHECK(n == kBaAddbaFrameBytes);
+  };
+
+  auto runDrain = [&](uint64_t t, uint32_t &txCount, uint16_t &lastStatus) {
+    if (!rt->hwdp.isActive() && rt->hwdp.enabled) return;
+    rt->ba.drainRxEvents(
+        t, true, rt->actionSeq, rt->selfMac,
+        [&](const uint8_t *sa) -> int { return rt->ba.ensurePeer(sa, rt->hwdp.shouldAdvertiseVht80(), 2u); },
+        [&](const uint8_t *sa, uint8_t tid, uint16_t win, uint16_t ssn) -> bool {
+          if (!awdlPool.va) return false;
+          if (rt->hwdp.enabled && (!rt->hwdp.isActive() || !rt->hwdp.isPeerReady(sa))) return false;
+          uint8_t *qva = nullptr;
+          uint64_t qbus = 0u;
+          bool wrapped = false;
+          if (!reoPoolTake(awdlPool, kReoQueueQosBytes, &qva, &qbus, &wrapped)) return false;
+          reoQueueInit(qva, tid, win, ssn);
+          return true;
+        },
+        [&](const uint8_t *frame, uint32_t len) -> bool {
+          if (len >= 29u) lastStatus = uint16_t(frame[27] | (uint16_t(frame[28]) << 8u));
+          ++txCount;
+          return true;
+        });
+  };
+
+  // Case A: Idle ADDBA Request (rapportd probe, no bulk transfer) must NOT be declined with STATUS=37;
+  // it stays queued while HWDP is idle and expires silently after kBaRxExpiryMs (800 ms).
+  uint8_t reqIdle[kBaAddbaFrameBytes] = {};
+  buildReq(kPeerMac, 5u, reqIdle);
+  CHECK(rt->ba.enqueueRxFrame(reqIdle, sizeof(reqIdle), now, rt->hwdpCoexHoldUntilMs));
+  uint32_t txCount = 0u;
+  uint16_t lastStatus = 0xffffu;
+  runDrain(now + 10u, txCount, lastStatus);
+  CHECK(txCount == 0u && rt->ba.respTx == 0u && awdlPool.takes == 0u && en0Pool.takes == 0u);
+
+  // Case B: Peer -> Tablet bulk transfer sends ADDBA Request at t0 while HWDP is still kIdle;
+  // 150 ms later HWDP becomes kActive -> deferred ADDBA Request is accepted with STATUS=0 using awdlPool ONLY.
+  now += 1000u;  // > kBaRxExpiryMs so reqIdle silently expires on next enqueue
+  uint8_t reqBulk[kBaAddbaFrameBytes] = {};
+  buildReq(kPeerMac, 7u, reqBulk);
+  CHECK(rt->ba.enqueueRxFrame(reqBulk, sizeof(reqBulk), now, rt->hwdpCoexHoldUntilMs));
+  CHECK(rt->ba.rxCount == 1u);  // stale reqIdle expired automatically
+  runDrain(now + 10u, txCount, lastStatus);
+  CHECK(txCount == 0u);  // still held while HWDP idle/bringing-up
+
+  std::vector<HwdpOp> ops;
+  uint64_t tBring = now + 20u;
+  driveBringup(rt->hwdp, 5745u, tBring, ops);
+  CHECK(rt->hwdp.isActive());
+  runDrain(tBring + 10u, txCount, lastStatus);
+  CHECK(txCount == 1u && lastStatus == kBaStatusSuccess);
+  CHECK(rt->ba.baRxOkCount() == 1u && awdlPool.takes == 1u && en0Pool.takes == 0u);
+
+  // Case C: Foreign Peer B sends ADDBA Request while HWDP is active for Peer A -> rejected by isPeerReady()
+  // without touching awdlPool or en0Pool.
+  uint8_t reqForeign[kBaAddbaFrameBytes] = {};
+  buildReq(peerB, 9u, reqForeign);
+  CHECK(rt->ba.enqueueRxFrame(reqForeign, sizeof(reqForeign), tBring + 30u, rt->hwdpCoexHoldUntilMs));
+  runDrain(tBring + 40u, txCount, lastStatus);
+  CHECK(txCount == 2u && lastStatus == kBaStatusDeclined);
+  CHECK(rt->ba.baRxOkCount() == 1u && awdlPool.takes == 1u && en0Pool.takes == 0u);
+}
+
 int main()
 {
   testBringupAndStrictTeardownOrder();
@@ -538,6 +925,11 @@ int main()
   testBaDrainRetryPreservesAddbaRequest();
   testHttActionOnlyModeAndMonitorTransitions();
   testAddbaTeardownBarriersAndUnmapRecovery();
+  testRapportdTwoPeerSynStormZeroBringups();
+  testStickyActivePeerAndBringupCooldown();
+  testDedicatedAwdlReoPoolIsolation500Cycles();
+  testPrecisePeerUnmap2AndEn0Persistence();
+  testAddbaDeferredUntilHwdpActiveAndPeerScoped();
   if (gFailures) {
     std::printf("awdl_hwdp_lifecycle_host: %d FAILURES (%d checks)\n", gFailures, gChecks);
     return 1;

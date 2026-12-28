@@ -4838,7 +4838,9 @@ bool gHwdpCrashTripped = false;  // persists across ladderReset(); auto-falls ba
 uint8_t gHwdpCrashState = 0u;
 uint32_t gHwdpCrashTx = 0u;
 uint32_t gLastPeerBest5g = 0u;
-StaDma gAwdlHwdpReoq = {};       // 17-TID REO block for HWDP vdev 3 (allocated from gReoPool per bringup)
+StaDma gAwdlReoPoolMem = {};     // dedicated 256 KiB REO DMA pool for AWDL HWDP/BA (never shares en0 gReoPool)
+ReoPool gAwdlReoPool = {};
+StaDma gAwdlHwdpReoq = {};       // 17-TID REO block for HWDP vdev 3 (allocated exclusively from gAwdlReoPool)
 uint8_t gAwdlWmiOut[awdl::kWmiOutCap + 256u] = {};
 
 void netRegister()
@@ -5552,7 +5554,6 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
         if (gAwdlRt->isRxDataAddressedToUs(eth, ethLen)) {
           if (gAwdlRt->enqueueRxEth(eth, ethLen, now)) {
             ++gAwdlRt->rxData;
-            gAwdlRt->hwdp.lastActivityMs = now;
           }
         }
       }
@@ -5574,7 +5575,6 @@ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_
         if (ethLen >= 14u && gAwdlRt->isRxDataAddressedToUs(gAwdlRt->ethDecapScratch, ethLen)) {
           if (gAwdlRt->enqueueRxEth(gAwdlRt->ethDecapScratch, ethLen, now)) {
             ++gAwdlRt->rxData;
-            gAwdlRt->hwdp.lastActivityMs = now;
           }
         }
         IOLockUnlock(gAwdlLock);
@@ -6507,7 +6507,6 @@ __attribute__((noinline)) bool awdlEngineEvent(uint32_t id, const uint8_t *paylo
   uint32_t actionBodyLen = 0;
   IOLockLock(gAwdlLock);
   if (gAwdlRt->ba.enqueueRxFrame(rx.frame, rx.bytes, now, gAwdlRt->hwdpCoexHoldUntilMs)) {
-    if (rx.bytes >= 16u) gAwdlRt->noteXferPeer(rx.frame + 10u, now);
     if (gAwdlRt->hwdp.isActive()) ++gAwdlRt->hwdpMgmtRxBa;
     consume = true;
   } else {
@@ -6572,14 +6571,12 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
   const bool escalatedNow = gAwdlRt->protoInited && nw_awdl_proto_is_escalated(&gAwdlRt->proto, now);
 
   // 0. Step Phase 2B WCN7860 Native TCL/REO HWDP VHT80 2x2 State Machine.
-  // Trigger immediately on an active AirDrop unicast transfer session (TCP SYN / port 8770 / ADDBA / >512B data)
-  // so vdev 3 is already kActive on social 5 GHz (5745/5220 MHz) when ADDBA arrives; once BA is negotiated and bulk
-  // traffic flows, perform an in-place VDEV channel switch to the peer's dominant 5 GHz data channel (e.g. ch 36 5180).
-  uint8_t xferPeerMac[6] = {};
+  // Trigger ONLY on a qualified bulk transfer peer (>= 6 frames > 512 B & >= 8 KiB within 2 s),
+  // never on tiny background rapportd/sharingd TCP SYN probes or bare ADDBA requests.
   uint8_t bulkPeerMac[6] = {};
   const bool hasBulk = gAwdlRt->hasBulkPeer(now, bulkPeerMac);
-  const bool hasXfer = hasBulk || gAwdlRt->hasXferPeer(now, xferPeerMac);
-  const uint8_t *activePeerMac = hasBulk ? bulkPeerMac : (hasXfer ? xferPeerMac : nullptr);
+  const bool hasXfer = hasBulk;
+  const uint8_t *activePeerMac = hasBulk ? bulkPeerMac : nullptr;
   const uint8_t *hwdpPeerCandidate = nullptr;
   bool hwdpPeerVht80 = true;
   uint8_t hwdpPeerNss = 2u;
@@ -6594,6 +6591,9 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
     gAwdlRt->hwdpFwAddbaNextMs = 0u;
     gAwdlRt->hwdpOnlyHeldAck = false;
     gAwdlRt->hwdpFwTxRate = 0u;
+    gAwdlRt->hwdpAnchorPeerId = 0xffffu;
+    gAwdlRt->hwdpDataPeerId = 0xffffu;
+    gAwdlHwdpReoq = {};
     if (!hasXfer || !gAwdlRt->hwdpPendingFreqMhz || now > gAwdlRt->hwdpPendingFreqAtMs + 2500u) {
       gAwdlRt->hwdpLockedFreqMhz = 0u;
       gAwdlRt->hwdpPendingFreqMhz = 0u;
@@ -6654,19 +6654,30 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
   awdl::AwdlHwdpEngine::StepContext hctx;
   hctx.urgentStop = stopReq || !awdlWantOn || staJoining || gHwdpCrashTripped || kickoutReset;
   hctx.staBusy = staJoining || staScanning;
-  hctx.staBulkIdleRelease = gStaThroughputBulk && !hasXfer && (gAwdlRt->txCount == 0u);
+  const bool en0ActiveTraffic = gStaThroughputHigh || gStaThroughputBulk || ((gStaRxBps + gStaTxBps) >= 64ULL * 1024ULL);
+  hctx.staBulkIdleRelease = en0ActiveTraffic && !hasBulk && (gAwdlRt->txCount == 0u);
   // Strict radio handoff: NEVER create HWDP vdev 3 until Monitor (vdev 2) and P2P ROC (vdev 1) are fully deleted.
   hctx.radioReady = (gAwdlRt->mon.state == awdl::MonState::kOff && gAwdlRt->roc.state == awdl::RocState::kDisabled);
+  const HttPeerMap *anchorMap = httPeerMapOf(gHtt, awdl::kAwdlHwdpVdevId, gAwdlRt->hwdp.anchorMac());
+  const HttPeerMap *dataMap = wmiMacUsable(gAwdlRt->hwdp.peerMac)
+                                  ? httPeerMapOf(gHtt, awdl::kAwdlHwdpVdevId, gAwdlRt->hwdp.peerMac)
+                                  : nullptr;
+  if (anchorMap) gAwdlRt->hwdpAnchorPeerId = uint16_t(anchorMap->peerId);
+  if (dataMap) gAwdlRt->hwdpDataPeerId = uint16_t(dataMap->peerId);
   hctx.peerMapped =
       (gHtt.peerMaps != gAwdlRt->hwdpPeerMapSeq) &&
-      ((gAwdlRt->hwdp.state == awdl::HwdpState::kWaitAnchorMap &&
-        httPeerMapOf(gHtt, awdl::kAwdlHwdpVdevId, gAwdlRt->hwdp.anchorMac()) != nullptr) ||
-       (gAwdlRt->hwdp.state == awdl::HwdpState::kWaitPeerMap &&
-        httPeerMapOf(gHtt, awdl::kAwdlHwdpVdevId, gAwdlRt->hwdp.peerMac) != nullptr));
-  hctx.peerUnmapped =
-      (gAwdlRt->hwdp.state != awdl::HwdpState::kTeardownWaitPeerDel &&
-       gAwdlRt->hwdp.state != awdl::HwdpState::kTeardownWaitAnchorDel) ||
-      (gHtt.peerUnmaps != gAwdlRt->hwdpPeerUnmapSeq);
+      ((gAwdlRt->hwdp.state == awdl::HwdpState::kWaitAnchorMap && anchorMap != nullptr) ||
+       (gAwdlRt->hwdp.state == awdl::HwdpState::kWaitPeerMap && dataMap != nullptr));
+  // Exact per-peer UNMAP/UNMAP2 barrier (matches peerId + vdevId=3, never satisfied by unrelated en0 unmaps).
+  if (gAwdlRt->hwdp.state == awdl::HwdpState::kTeardownWaitPeerDel) {
+    const bool idStillMapped = (gAwdlRt->hwdpDataPeerId != 0xffffu) && httPeerIdMapped(gHtt, gAwdlRt->hwdpDataPeerId);
+    hctx.peerUnmapped = (dataMap == nullptr) && !idStillMapped;
+  } else if (gAwdlRt->hwdp.state == awdl::HwdpState::kTeardownWaitAnchorDel) {
+    const bool idStillMapped = (gAwdlRt->hwdpAnchorPeerId != 0xffffu) && httPeerIdMapped(gHtt, gAwdlRt->hwdpAnchorPeerId);
+    hctx.peerUnmapped = (anchorMap == nullptr) && !idStillMapped;
+  } else {
+    hctx.peerUnmapped = true;
+  }
   hctx.delbaDone = (gAwdlRt->baTxComplOk + gAwdlRt->baTxComplFail) != gAwdlRt->hwdpDelbaComplSeq;
   hctx.inFlightTcl = dpInFlightTxCount(gDp);
   hctx.nowMs = now;
@@ -6899,11 +6910,11 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
       IOLockUnlock(gAwdlLock);
     } else {
       uint64_t reoBus = 0u;
-      if (hwdpOp == awdl::HwdpOp::kSendSetupReo && gReoPool.va) {
+      if (hwdpOp == awdl::HwdpOp::kSendSetupReo && gAwdlReoPool.va) {
         const uint32_t tid = gAwdlRt->hwdp.reoTid;
-        if (tid == 0u || !gAwdlHwdpReoq.va) {
+        if (!gAwdlHwdpReoq.va) {
           bool wrapped = false;
-          if (reoPoolTake(gReoPool, stadetail::kStaReoqBytes, &gAwdlHwdpReoq.va, &gAwdlHwdpReoq.bus, &wrapped)) {
+          if (reoPoolTake(gAwdlReoPool, stadetail::kStaReoqBytes, &gAwdlHwdpReoq.va, &gAwdlHwdpReoq.bus, &wrapped)) {
             gAwdlHwdpReoq.bytes = stadetail::kStaReoqBytes;
           } else {
             gAwdlHwdpReoq = {};
@@ -7016,7 +7027,6 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
             if (ethLen >= 14u && gAwdlRt->isRxDataAddressedToUs(gAwdlRt->ethDecapScratch, ethLen)) {
               if (gAwdlRt->enqueueRxEth(gAwdlRt->ethDecapScratch, ethLen, now)) {
                 ++gAwdlRt->rxData;
-                gAwdlRt->hwdp.lastActivityMs = now;
               }
             }
             IOLockUnlock(gAwdlLock);
@@ -7025,7 +7035,6 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
           if (awdl::AwdlBaManager::isBaActionFrame(dot11, len)) {
             IOLockLock(gAwdlLock);
             if (gAwdlRt->ba.enqueueRxFrame(dot11, len, now, gAwdlRt->hwdpCoexHoldUntilMs)) {
-              if (len >= 16u) gAwdlRt->noteXferPeer(dot11 + 10u, now);
               if (gAwdlRt->hwdp.isActive()) ++gAwdlRt->hwdpDpRxBa;
             }
             IOLockUnlock(gAwdlLock);
@@ -7090,18 +7099,23 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
     IOLockLock(gAwdlLock);
     return rc == 1;
   };
-  // Never pop & decline an ADDBA Request while HWDP vdev 3 is mid-bringup (~150 ms < 800 ms expiry);
-  // wait until vdev 3 is kActive so REO queue setup targets the real TDLS peer and replies STATUS=0 ACCEPTED.
+  // Never pop & decline an ADDBA Request while HWDP is enabled and not yet kActive:
+  // during peer -> tablet transfer startup the peer sends ADDBA Request alongside the first few data frames before
+  // hasBulkPeer() triggers HWDP bringup (~150 ms < kBaRxExpiryMs 800 ms). Holding the request until vdev 3 is
+  // kActive lets us allocate REO from gAwdlReoPool on vdev 3 and reply STATUS=0 ACCEPTED (BA64); if no bulk
+  // transfer follows (idle rapportd probe), enqueueRxFrame/drainRxEvents silently expires it after 800 ms without
+  // sending STATUS=37 DECLINED that would disable the peer's TX A-MPDU aggregation.
   if (gAwdlRt->hwdp.isActive() || !gAwdlRt->hwdp.enabled) {
     gAwdlRt->ba.drainRxEvents(
         now, awdlWantOn, gAwdlRt->actionSeq, gAwdlRt->selfMac,
         [&](const uint8_t *sa) -> int { return gAwdlRt->ba.ensurePeer(sa, gAwdlRt->hwdp.shouldAdvertiseVht80(), 2u); },
         [&](const uint8_t *sa, uint8_t tid, uint16_t win, uint16_t ssn) -> bool {
-          if (!gReoPool.va) return false;
+          if (!gAwdlReoPool.va) return false;
+          if (gAwdlRt->hwdp.enabled && (!gAwdlRt->hwdp.isActive() || !gAwdlRt->hwdp.isPeerReady(sa))) return false;
           uint8_t *qva = nullptr;
           uint64_t qbus = 0u;
           bool wrapped = false;
-          if (!reoPoolTake(gReoPool, kReoQueueQosBytes, &qva, &qbus, &wrapped)) return false;
+          if (!reoPoolTake(gAwdlReoPool, kReoQueueQosBytes, &qva, &qbus, &wrapped)) return false;
           reoQueueInit(qva, tid, win, ssn);
           WmiWriter w;
           const uint32_t baVdev = gAwdlRt->hwdp.isActive() ? awdl::kAwdlHwdpVdevId : awdl::kAwdlVdevId;
@@ -7162,6 +7176,7 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
           awdl::encapEthToDot11Data(slot.frame, slot.len, gAwdlRt->selfMac, seq12, gAwdlRt->dot11Scratch,
                                     sizeof(gAwdlRt->dot11Scratch), false);
       if (flen && dpSendAwdlRawDeferred(gDp, gChipIo, gAwdlRt->dot11Scratch, flen, 0u, 0u)) {
+        const bool isBulkTx = slot.len > 512u;
         gAwdlRt->removeTxAt(idx);
         ++gAwdlRt->txUcCount;
         ++gAwdlRt->txUcPeerOnCount;
@@ -7169,7 +7184,7 @@ __attribute__((noinline)) void awdlEngineTurn(uint64_t now, bool stopping)
         ++gAwdlRt->tclTxOk;
         ++gAwdlRt->tclComplOk;
         ++hwdpSent;
-        gAwdlRt->hwdp.lastActivityMs = now;
+        if (isBulkTx) gAwdlRt->hwdp.lastActivityMs = now;
       } else {
         // Transient hardware TX pool/ring backpressure is not a packet drop; stop batch cleanly and retry next turn.
         if (gDp.freeTx != kDpTxBuffers) ++gAwdlRt->tclTxErr;
@@ -7549,7 +7564,7 @@ __attribute__((noinline)) void publishPerfTelemetry(IOService *owner, uint64_t n
     const unsigned rxSs = (ri12 >> 24u) & 0x7fu;
     snprintf(hwdpBuf, sizeof hwdpBuf,
              "state=%u freq=%u bw=%u vht80=%u bank1=%u tx=%u rx=%u ackc=%u delba=%u fwba=%u txba=%u/%u/%u "
-             "atqm=%u/%u/%u(%u) ba=%u/%u(%u/%u/%u/%u) rxphy=%u/%u/%u/%u ko=%u/%u sw=%u pf=%u drop=%llu up=%u/%u cb=%u(%u,%u)",
+             "atqm=%u/%u/%u(%u) ba=%u/%u(%u/%u/%u/%u) rxphy=%u/%u/%u/%u ko=%u/%u sw=%u pf=%u drop=%llu up=%u/%u areo=%u/%u ereo=%u/%u cb=%u(%u,%u)",
              unsigned(h.state), h.activeFreqMhz, unsigned(h.activeBwMhz), h.shouldAdvertiseVht80() ? 1u : 0u,
              gDp.awdlTxReady ? 1u : 0u, gDp.st.awdlTxFrames, gDp.st.awdlRxFrames,
              gAwdlRt->txAckCoalesced, gAwdlRt->hwdpDelbaSent,
@@ -7562,7 +7577,8 @@ __attribute__((noinline)) void publishPerfTelemetry(IOService *owner, uint64_t n
              gAwdlRt->hwdpKickouts, gAwdlRt->hwdpRoamBmiss,
              h.chSwitches, gLastPeerBest5g,
              (unsigned long long)(gAwdlRt->tclTxErr + gAwdlRt->rxDropped),
-             h.bringups, h.teardowns, gHwdpCrashTripped ? 1u : 0u, unsigned(gHwdpCrashState), gHwdpCrashTx);
+             h.bringups, h.teardowns, gAwdlReoPool.takes, gAwdlReoPool.wraps, gReoPool.takes, gReoPool.wraps,
+             gHwdpCrashTripped ? 1u : 0u, unsigned(gHwdpCrashState), gHwdpCrashTx);
     owner->setProperty("piano-wifi-awdl-hwdp", hwdpBuf);
   }
 }
@@ -7650,6 +7666,9 @@ __attribute__((noinline)) void ladderReset()
   renew(gStaReoq2);
   renew(gReoPoolMem);
   renew(gReoPool);
+  renew(gAwdlReoPoolMem);
+  renew(gAwdlReoPool);
+  renew(gAwdlHwdpReoq);
   {
     const uint32_t total = gBa.total, acc = gBa.totalAccepted, dec = gBa.totalDeclined, end = gBa.totalEnded;
     renew(gBa);
@@ -7800,6 +7819,13 @@ int level7(IOService *owner)
       gAwdlTxDma.va = arenaAlloc(gArena, kAwdlTxDmaBytes, &gAwdlTxDma.bus);
       gAwdlTxDma.bytes = gAwdlTxDma.va ? kAwdlTxDmaBytes : 0u;
       ok = gAwdlTxDma.va != nullptr;
+    }
+    if (ok && gArgs.awdl && !gAwdlReoPoolMem.va) {
+      gAwdlReoPoolMem.va = arenaAlloc(gArena, kAwdlReoPoolBytes, &gAwdlReoPoolMem.bus);
+      gAwdlReoPoolMem.bytes = gAwdlReoPoolMem.va ? kAwdlReoPoolBytes : 0u;
+      if (gAwdlReoPoolMem.va) reoPoolInit(gAwdlReoPool, gAwdlReoPoolMem.va, gAwdlReoPoolMem.bus, gAwdlReoPoolMem.bytes);
+      note("level 7: dedicated AWDL REO pool: %s (%u KiB; isolated from en0 gReoPool)",
+           gAwdlReoPoolMem.va ? "planned" : "NOT planned", kAwdlReoPoolBytes >> 10);
     }
     if (ok && gArgs.reoPool && !gReoPoolMem.va) {
       gReoPoolMem.va = arenaAlloc(gArena, kReoPoolBytes, &gReoPoolMem.bus);

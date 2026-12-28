@@ -43,8 +43,14 @@ constexpr uint32_t kVdevSubtypeP2pDevice = 1u;
 constexpr uint32_t kMonVdevId = 2u;
 constexpr uint32_t kAwdlHwdpVdevId = 3u;
 constexpr uint32_t kAwdlHwdpMaxInFlightMgmt = 8u;
-constexpr uint32_t kAwdlHwdpIdleTimeoutMs = 5000u;
+constexpr uint32_t kAwdlHwdpIdleTimeoutMs = 3000u;
 constexpr uint32_t kAwdlHwdpStaBusyIdleTimeoutMs = 1000u;
+constexpr uint32_t kAwdlHwdpPeerStickyMs = 2000u;
+constexpr uint32_t kAwdlHwdpBringupCooldownMs = 2000u;
+constexpr uint32_t kAwdlBulkPeersMax = 4u;
+constexpr uint32_t kAwdlBulkWindowMs = 2000u;
+constexpr uint32_t kAwdlBulkMinFrames = 6u;
+constexpr uint32_t kAwdlBulkMinBytes = 8192u;
 constexpr uint32_t kAwdlHwdpCmdTimeoutMs = 300u;
 constexpr uint32_t kAwdlHwdpDrainTimeoutMs = 150u;
 constexpr uint32_t kAwdlHwdpBmissMax = 65535u;
@@ -343,6 +349,9 @@ struct AwdlCoexPolicy {
     return len <= 128u;
   }
 
+  // Coex hold predicate: AirDrop TCP port 8770 or bulk TCP/UDP payload (> 512 B).
+  // NEVER matches arbitrary ephemeral TCP SYN (background rapportd/sharingd probes across nearby
+  // Apple devices) and NEVER directly triggers HWDP vdev 3 bringup (gated strictly by hasBulkPeer).
   static PIANO_AWDL_ENG_NOINLINE bool isXferTriggerEth(const uint8_t *eth, uint32_t len)
   {
     if (!eth || len < 14u + 40u || (eth[0] & 0x01u) != 0u) return false;
@@ -353,8 +362,7 @@ struct AwdlCoexPolicy {
       const uint8_t *tcp = ip6 + 40u;
       const uint16_t sport = uint16_t((uint16_t(tcp[0]) << 8u) | tcp[1]);
       const uint16_t dport = uint16_t((uint16_t(tcp[2]) << 8u) | tcp[3]);
-      const uint8_t flags = tcp[13];
-      if ((flags & 0x02u) != 0u || sport == 8770u || dport == 8770u || len > 512u) return true;
+      if (sport == 8770u || dport == 8770u || len > 512u) return true;
     } else if (ip6[6] == 17u && len > 512u) {
       return true;
     }
@@ -2518,6 +2526,9 @@ struct AwdlHwdpEngine {
   uint32_t staPsSuspendCount = 0u;
   uint32_t staPsRestoreCount = 0u;
   uint32_t cmdTimeouts = 0u;
+  uint64_t lastTeardownMs = 0u;
+  bool lastTeardownWasChSwitch = false;
+  uint32_t bringupCooldownMs = kAwdlHwdpBringupCooldownMs;
 
   struct StepContext {
     bool wantActive = false;
@@ -2556,11 +2567,12 @@ struct AwdlHwdpEngine {
   // Pitfall 2: never advertise TLV 0x11 + Opclass 128 unless 80 MHz HWDP is active.
   bool shouldAdvertiseVht80() const { return state == HwdpState::kActive && activeBwMhz >= 80u; }
 
-  void beginTeardown(bool urgent, uint64_t nowMs)
+  void beginTeardown(bool urgent, uint64_t nowMs, bool isChSwitch = false)
   {
     if (state == HwdpState::kIdle || isTearingDown()) return;
     if (urgent) ++urgentTeardowns;
     ++teardowns;
+    lastTeardownWasChSwitch = isChSwitch;
     stateEnteredMs = nowMs;
     if (peerCreated || peerAssociated || anchorCreated || vdevUp) {
       state = HwdpState::kTeardownDrainTx;
@@ -2569,11 +2581,11 @@ struct AwdlHwdpEngine {
     } else if (vdevCreated) {
       state = HwdpState::kTeardownVdevDelete;
     } else {
-      finishIdle();
+      finishIdle(nowMs);
     }
   }
 
-  void finishIdle()
+  void finishIdle(uint64_t nowMs = 0u)
   {
     if (staPsSuspended) {
       staPsSuspended = false;
@@ -2594,6 +2606,7 @@ struct AwdlHwdpEngine {
     activeCenterFreqMhz = 0u;
     activeEnteredMs = 0u;
     lastChSwitchMs = 0u;
+    if (nowMs > 0u) lastTeardownMs = nowMs;
     piano_awdl_memset(peerMac, 0, 6u);
   }
 
@@ -2609,8 +2622,13 @@ struct AwdlHwdpEngine {
     switch (state) {
     case HwdpState::kIdle:
       if (!enabled || !ctx.wantActive || ctx.urgentStop || ctx.staBusy || !ctx.radioReady) return HwdpOp::kNone;
+      if (!lastTeardownWasChSwitch && lastTeardownMs > 0u && bringupCooldownMs > 0u &&
+          ctx.nowMs < lastTeardownMs + bringupCooldownMs) {
+        return HwdpOp::kNone;
+      }
       if (!ctx.peerMac || !wmiMacUsable(ctx.peerMac) || !wmiMacUsable(selfMac)) return HwdpOp::kNone;
       if (ctx.targetFreqMhz < 5000u) return HwdpOp::kNone;
+      lastTeardownWasChSwitch = false;
       piano_awdl_memcpy(peerMac, ctx.peerMac, 6u);
       activeFreqMhz = ctx.targetFreqMhz;
       peerSupportsVht80 = ctx.peerSupportsVht80;
@@ -2706,20 +2724,22 @@ struct AwdlHwdpEngine {
     case HwdpState::kAuthorizePeer:  return HwdpOp::kSendPeerAuthorize;
 
     case HwdpState::kActive: {
-      const bool peerChanged = ctx.peerMac && wmiMacUsable(ctx.peerMac) && !bytesEqual(ctx.peerMac, peerMac, 6u);
+      const bool peerChanged = ctx.wantActive && ctx.peerMac && wmiMacUsable(ctx.peerMac) &&
+                               !bytesEqual(ctx.peerMac, peerMac, 6u) &&
+                               ctx.nowMs >= lastActivityMs + kAwdlHwdpPeerStickyMs;
       const bool freqChanged = ctx.wantActive && ctx.targetFreqMhz >= 5000u && ctx.targetFreqMhz != activeFreqMhz;
       const uint32_t idleLimitMs = ctx.staBulkIdleRelease ? kAwdlHwdpStaBusyIdleTimeoutMs : kAwdlHwdpIdleTimeoutMs;
       if (!ctx.wantActive && ctx.nowMs >= lastActivityMs + idleLimitMs) {
-        beginTeardown(false, ctx.nowMs);
+        beginTeardown(false, ctx.nowMs, false);
       } else if (peerChanged) {
-        beginTeardown(false, ctx.nowMs);
+        beginTeardown(false, ctx.nowMs, false);
       } else if (freqChanged && ctx.nowMs >= lastChSwitchMs + 500u) {
         // Safe Pitfall #1 channel switch: WCN7860 asserts on VDEV_START if TDLS/anchor peers remain attached
         // across VDEV_STOP. Tear down cleanly (DrainTx -> Reo -> VdevDown -> PeerDel -> AnchorDel -> VdevStop -> VdevDel)
         // and let the next tick bring vdev 3 cleanly up on targetFreqMhz.
         lastChSwitchMs = ctx.nowMs;
         ++chSwitches;
-        beginTeardown(false, ctx.nowMs);
+        beginTeardown(false, ctx.nowMs, true);
         return HwdpOp::kNone;
       }
       return HwdpOp::kNone;
@@ -2792,7 +2812,7 @@ struct AwdlHwdpEngine {
     case HwdpState::kTeardownWaitVdevDel:
       if (ctx.nowMs >= stateEnteredMs + kAwdlHwdpCmdTimeoutMs) {
         ++cmdTimeouts;
-        finishIdle();
+        finishIdle(ctx.nowMs);
       }
       return HwdpOp::kNone;
     }
@@ -2965,9 +2985,8 @@ struct AwdlHwdpEngine {
 
   bool onVdevDeleteResp(uint32_t vdevId, uint64_t nowMs)
   {
-    (void)nowMs;
     if (vdevId != kAwdlHwdpVdevId) return false;
-    finishIdle();
+    finishIdle(nowMs);
     return true;
   }
 
@@ -3326,6 +3345,18 @@ struct AwdlHwRuntime {
   uint32_t rxMalformedActions = 0;
   uint32_t hwdpKickouts = 0, hwdpRoamBmiss = 0;
   bool hwdpKickoutPending = false;
+  uint16_t hwdpAnchorPeerId = 0xffffu;
+  uint16_t hwdpDataPeerId = 0xffffu;
+
+  struct BulkPeerSlot {
+    uint8_t mac[6] = {};
+    uint32_t frames = 0u;
+    uint32_t bytes = 0u;
+    uint64_t lastMs = 0u;
+    bool used = false;
+    bool qualified = false;
+  };
+  BulkPeerSlot bulkPeers[kAwdlBulkPeersMax];
 
   void noteXferPeer(const uint8_t peer[6], uint64_t nowMs)
   {
@@ -3336,31 +3367,94 @@ struct AwdlHwRuntime {
 
   bool hasXferPeer(uint64_t nowMs, uint8_t outMac[6]) const
   {
-    if (!xferPeerLastMs || nowMs > xferPeerLastMs + kAwdlHwdpIdleTimeoutMs || !wmiMacUsable(xferPeerMac)) return false;
-    if (protoInited && !nw_awdl_proto_find_peer(&proto, xferPeerMac)) return false;
-    if (outMac) piano_awdl_memcpy(outMac, xferPeerMac, 6u);
-    return true;
+    return hasBulkPeer(nowMs, outMac);
   }
 
   void noteBulkUc(const uint8_t peer[6], uint32_t len, uint64_t nowMs)
   {
     if (!peer || len <= 512u || (peer[0] & 0x01u) != 0u || !wmiMacUsable(peer)) return;
-    noteXferPeer(peer, nowMs);
-    if (!bytesEqual(bulkUcPeer, peer, 6u) || (bulkUcLastMs && nowMs > bulkUcLastMs + 3000u)) {
-      piano_awdl_memcpy(bulkUcPeer, peer, 6u);
-      bulkUcCount = 1u;
-    } else {
-      ++bulkUcCount;
+    if (hwdp.isActive() && bytesEqual(peer, hwdp.peerMac, 6u)) {
+      hwdp.lastActivityMs = nowMs;
     }
-    bulkUcLastMs = nowMs;
+    int slot = -1;
+    int freeSlot = -1;
+    int oldestSlot = -1;
+    uint64_t oldestMs = ~0ull;
+    for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) {
+      if (bulkPeers[i].used && bytesEqual(bulkPeers[i].mac, peer, 6u)) {
+        slot = int(i);
+        break;
+      }
+      if (!bulkPeers[i].used) {
+        if (freeSlot < 0) freeSlot = int(i);
+        continue;
+      }
+      if (hwdp.isActive() && bytesEqual(bulkPeers[i].mac, hwdp.peerMac, 6u)) continue;
+      if (bulkPeers[i].lastMs < oldestMs) {
+        oldestMs = bulkPeers[i].lastMs;
+        oldestSlot = int(i);
+      }
+    }
+    if (slot < 0) {
+      slot = freeSlot >= 0 ? freeSlot : (oldestSlot >= 0 ? oldestSlot : 0);
+      bulkPeers[slot] = BulkPeerSlot{};
+      piano_awdl_memcpy(bulkPeers[slot].mac, peer, 6u);
+      bulkPeers[slot].used = true;
+    }
+    BulkPeerSlot &s = bulkPeers[slot];
+    if (s.lastMs && nowMs > s.lastMs + kAwdlBulkWindowMs) {
+      s.frames = 0u;
+      s.bytes = 0u;
+      s.qualified = false;
+    }
+    ++s.frames;
+    s.bytes += len;
+    s.lastMs = nowMs;
+    if (s.frames >= kAwdlBulkMinFrames && s.bytes >= kAwdlBulkMinBytes) {
+      s.qualified = true;
+      noteXferPeer(peer, nowMs);
+      piano_awdl_memcpy(bulkUcPeer, peer, 6u);
+      bulkUcCount = s.frames;
+      bulkUcLastMs = nowMs;
+    }
   }
 
+  // Select the qualified bulk peer for HWDP vdev 3:
+  //   1. While HWDP is active, stay sticky on hwdp.peerMac while it has bulk activity within
+  //      kAwdlHwdpPeerStickyMs so background probes from a second Apple device can NEVER trigger peerChanged.
+  //   2. Otherwise, pick the freshest peer that has transferred >= kAwdlBulkMinFrames (>512 B) AND
+  //      >= kAwdlBulkMinBytes within kAwdlBulkWindowMs.
   bool hasBulkPeer(uint64_t nowMs, uint8_t outMac[6]) const
   {
-    if (bulkUcCount < 4u || !bulkUcLastMs || nowMs > bulkUcLastMs + 3000u) return false;
-    if (!wmiMacUsable(bulkUcPeer)) return false;
-    if (protoInited && !nw_awdl_proto_find_peer(&proto, bulkUcPeer)) return false;
-    if (outMac) piano_awdl_memcpy(outMac, bulkUcPeer, 6u);
+    auto peerLive = [&](const uint8_t mac[6]) -> bool {
+      return wmiMacUsable(mac) && (!protoInited || nw_awdl_proto_find_peer(&proto, mac) != nullptr);
+    };
+    if (hwdp.isActive() && wmiMacUsable(hwdp.peerMac) && peerLive(hwdp.peerMac)) {
+      for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) {
+        const BulkPeerSlot &s = bulkPeers[i];
+        if (s.used && bytesEqual(s.mac, hwdp.peerMac, 6u) && s.lastMs && nowMs <= s.lastMs + kAwdlHwdpPeerStickyMs) {
+          if (outMac) piano_awdl_memcpy(outMac, hwdp.peerMac, 6u);
+          return true;
+        }
+      }
+      if (nowMs < hwdp.lastActivityMs + kAwdlHwdpPeerStickyMs) {
+        if (outMac) piano_awdl_memcpy(outMac, hwdp.peerMac, 6u);
+        return true;
+      }
+    }
+    int best = -1;
+    uint64_t bestMs = 0u;
+    for (uint32_t i = 0u; i < kAwdlBulkPeersMax; ++i) {
+      const BulkPeerSlot &s = bulkPeers[i];
+      if (!s.used || !s.qualified || !s.lastMs || nowMs > s.lastMs + kAwdlBulkWindowMs) continue;
+      if (!peerLive(s.mac)) continue;
+      if (best < 0 || s.lastMs > bestMs) {
+        best = int(i);
+        bestMs = s.lastMs;
+      }
+    }
+    if (best < 0) return false;
+    if (outMac) piano_awdl_memcpy(outMac, bulkPeers[best].mac, 6u);
     return true;
   }
   uint64_t tclTxOk = 0, tclTxErr = 0, tclComplOk = 0, tclComplFail = 0;
@@ -3431,6 +3525,9 @@ struct AwdlHwRuntime {
   {
     piano_awdl_memset(this, 0, sizeof(*this));
     hwdpRateApplied = 0xffu;
+    hwdpAnchorPeerId = 0xffffu;
+    hwdpDataPeerId = 0xffffu;
+    hwdp.bringupCooldownMs = kAwdlHwdpBringupCooldownMs;
     dpMode = kHwdpModeCoex;
     isMaster = 1u;
     selfMetric = 60u;
@@ -3621,7 +3718,6 @@ struct AwdlHwRuntime {
   PIANO_AWDL_ENG_NOINLINE bool enqueueTxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs)
   {
     if (!eth || len < 14u || len > kAwdlEthMax) return false;
-    if (hwdp.isActive() && (eth[0] & 0x01u) == 0u) noteXferPeer(eth, nowMs);
     noteBulkUc(eth, len, nowMs);
     if (protoInited) (void)nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
     if (AwdlCoexPolicy::isBackgroundIcmpv6NdpMld(eth, len)) {
@@ -3634,7 +3730,6 @@ struct AwdlHwRuntime {
         activePeerBoostUntilMs = nowMs + kActivePeerBoostMs;
       }
       if (AwdlCoexPolicy::isXferTriggerEth(eth, len)) {
-        noteXferPeer(eth, nowMs);
         if (hwdpActive || dpMode == kHwdpModeCoex) {
           hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
           ++coexHolds;
@@ -3840,7 +3935,6 @@ struct AwdlHwRuntime {
   PIANO_AWDL_ENG_NOINLINE bool enqueueRxEth(const uint8_t *eth, uint32_t len, uint64_t nowMs)
   {
     if (!eth || len < 14u || len > kAwdlEthMax) return false;
-    if (hwdp.isActive() && (eth[6] & 0x01u) == 0u) noteXferPeer(eth + 6u, nowMs);
     noteBulkUc(eth + 6u, len, nowMs);
     if (protoInited) (void)nw_awdl_proto_note_rx_eth(&proto, eth, len, nowMs);
     touchPeer(eth + 6u, -50, hwdpFreqMhz, 0xa2u, 60u, nowMs);
@@ -3849,7 +3943,6 @@ struct AwdlHwRuntime {
     } else if (AwdlCoexPolicy::isActiveIpv6UnicastSession(eth, len, selfMac, true)) {
       activePeerBoostUntilMs = nowMs + kActivePeerBoostMs;
       if (AwdlCoexPolicy::isXferTriggerEth(eth, len)) {
-        noteXferPeer(eth + 6u, nowMs);
         if (hwdpActive || dpMode == kHwdpModeCoex) {
           hwdpCoexHoldUntilMs = nowMs + kCoexHoldMs;
           ++coexHolds;
