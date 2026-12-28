@@ -59,7 +59,7 @@ namespace awdlif {
 
 constexpr uint32_t kAwdlIfefFlags = 0x003e0000u;   // IFEF_LOCALNET_PRIVATE | IPV6_ND6ALT | RESTRICTED_RECV | AWDL | NOACKPRI
 constexpr uint32_t kAwdlDefaultMtu = 1484u;
-constexpr uint64_t kAwdlLinkSpeedBps = 150ULL * 1000ULL * 1000ULL;
+constexpr uint64_t kAwdlLinkSpeedBps = 866700000ULL;  // VHT80 2x2 MCS9 SGI ceiling so high-RTT ifclassq AQM does not throttle awdl0
 constexpr uint32_t kAwdlMaxIoctlBuf = 0x3c00u;
 constexpr uint32_t kAwdlStatsBufBytes = 2048u;
 

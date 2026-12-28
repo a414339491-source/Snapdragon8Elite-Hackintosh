@@ -38,7 +38,7 @@
                               // that acts on them is included at the end of this file)
 
 namespace {
-constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
+constexpr UInt64 kLinkSpeed = 2402 * 1000000ULL;     // HE160 2x2 PHY ceiling so macOS ifclassq AQM does not cap en0 at 150 Mbps
 constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

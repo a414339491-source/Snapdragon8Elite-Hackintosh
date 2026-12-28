@@ -49,11 +49,11 @@ struct HttPeerMap {
   uint8_t mac[6] = {};
   bool unmapped = false, hasSearch = false;
 };
-constexpr unsigned kHttPeerMapsKept = 4;
+constexpr unsigned kHttPeerMapsKept = 8;
 
 struct HttRx {
   HttRing ring[kHttRings];
-  HttPeerMap peer[kHttPeerMapsKept];   // the last four peer maps and unmaps, the newest at (peerEvents - 1) % 4
+  HttPeerMap peer[kHttPeerMapsKept];   // the last eight peer maps and unmaps, the newest at (peerEvents - 1) % 8
   uint32_t peerEvents = 0, peerUnmaps = 0;
   // the buffers: the refill ring's, then each status ring's
   uint64_t refillBus[kRxRefillEntries] = {};
@@ -72,7 +72,7 @@ struct HttRx {
   uint32_t t2hMessages = 0, t2hTypes[8] = {}, t2hTypeCount = 0, peerMaps = 0;
   uint32_t refillPosted = 0, refillTaken = 0, statusRecycled = 0, errorsSeen = 0, macBufFilled[kRxRadios] = {};
   uint32_t announced = 0;
-  bool errDstOwned = false;   // when true, PianoWifi AWDL Monitor VDEV owns draining kHttErrDst
+  bool errDstOwned = false;   // when true, PianoWifi AWDL drainMonitorErrDst owns draining kHttErrDst
 };
 
 // Linux ath12k/hal.c SRNG pointer barriers on ARM64: dma_rmb() after reading head/tail, dma_wmb() before writing LMAC
@@ -284,16 +284,32 @@ inline void httReceive(HttRx &rx, const uint8_t *payload, uint32_t length)
              type == kHttT2hPeerUnmap2) {
     if (length < 12) return;
     const bool unmap = type == kHttT2hPeerUnmap || type == kHttT2hPeerUnmap2;
+    const uint32_t vdevId = (word0 >> 8) & 0xffu;
+    const uint32_t peerId = (word0 >> 16) & 0xffffu;
+    const uint32_t lo = get32(payload + 4), word2 = get32(payload + 8);
+    uint8_t mac[6] = {};
+    for (unsigned i = 0; i < 4; ++i) mac[i] = uint8_t(lo >> (8 * i));
+    mac[4] = uint8_t(word2 & 0xffu);
+    mac[5] = uint8_t((word2 >> 8) & 0xffu);
+    // HTT_T2H_PEER_UNMAP2 (0x1f) may carry only peerId with zero MAC bytes; recover MAC from prior MAP so
+    // httPeerMapOf() reliably invalidates the deleted peer instead of matching stale hwPeerId/astHash.
+    if (unmap && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u) {
+      const uint32_t kept = rx.peerEvents < kHttPeerMapsKept ? rx.peerEvents : kHttPeerMapsKept;
+      for (uint32_t i = 0; i < kept; ++i) {
+        const HttPeerMap &prev = rx.peer[(rx.peerEvents - 1 - i) % kHttPeerMapsKept];
+        if (!prev.unmapped && prev.peerId == peerId) {
+          for (unsigned k = 0; k < 6; ++k) mac[k] = prev.mac[k];
+          break;
+        }
+      }
+    }
     HttPeerMap &p = rx.peer[rx.peerEvents % kHttPeerMapsKept];
     renew(p);
     p.type = type;
     p.unmapped = unmap;
-    p.vdevId = (word0 >> 8) & 0xffu;
-    p.peerId = (word0 >> 16) & 0xffffu;
-    const uint32_t lo = get32(payload + 4), word2 = get32(payload + 8);
-    for (unsigned i = 0; i < 4; ++i) p.mac[i] = uint8_t(lo >> (8 * i));
-    p.mac[4] = uint8_t(word2 & 0xffu);
-    p.mac[5] = uint8_t((word2 >> 8) & 0xffu);
+    p.vdevId = vdevId;
+    p.peerId = peerId;
+    for (unsigned k = 0; k < 6; ++k) p.mac[k] = mac[k];
     if (!unmap) {
       const uint32_t word3 = length >= 16 ? get32(payload + 12) : 0;
       if (type == kHttT2hPeerMap3) {
